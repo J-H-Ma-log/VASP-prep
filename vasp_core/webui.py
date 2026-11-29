@@ -321,25 +321,37 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "path": str(target), "items": items,
                                         "parent": str(target.parent)})
             if path == "/api/db/providers":
-                # 数据源能力表：网页据此显示"哪些能直接下、哪些要导入"
+                # 数据源能力表：v5 起只支持 MP（官方 API，需要 key）
                 return self._json(200, {"ok": True, "providers": [
-                    {"id": "mp", "label": "Materials Project（OPTIMADE，免 key）", "mode": "search+download"},
-                    {"id": "oqmd", "label": "OQMD（OPTIMADE，免 key）", "mode": "search+download"},
-                    {"id": "aflow", "label": "AFLOW（AFLUX 检索）", "mode": "search"},
-                    {"id": "2dmatpedia", "label": "2Dmatpedia（整库缓存）", "mode": "search"},
-                    {"id": "c2db", "label": "C2DB（需官网导出）", "mode": "import"},
-                    {"id": "icsd", "label": "ICSD（订阅，导出后导入）", "mode": "import"},
+                    {"id": "mp", "label": "Materials Project（官方 API，需要 API key）",
+                     "mode": "search+download"},
                 ]})
+            if path == "/api/db/status":
+                # key 配置状态给网页显示；绝不返回 key 本身
+                env_key = (os.environ.get(CFG.db.mp_api_key_env) or "").strip()
+                configured = bool(env_key or CFG.db.mp_api_key)
+                source = "env" if env_key else ("local" if CFG.db.mp_api_key else "")
+                return self._json(200, {"ok": True, "configured": configured,
+                                        "source": source, "env_name": CFG.db.mp_api_key_env})
             if path == "/api/db/search":
                 qs = parse_qs(urlparse(self.path).query)
                 provider = (qs.get("provider") or ["mp"])[0]
                 formula = (qs.get("formula") or [""])[0].strip()
-                limit = int((qs.get("limit") or ["20"])[0])
+                try:
+                    limit = int((qs.get("limit") or ["20"])[0])
+                    offset = int((qs.get("offset") or ["0"])[0])
+                except ValueError:
+                    raise PrepError("limit/offset 必须是整数")
+                if provider != "mp":
+                    raise PrepError(f"目前只支持 Materials Project（收到 {provider!r}）")
                 if not formula:
                     raise PrepError("请先填化学式，例如 MoS2")
                 with _PREP_LOCK:
-                    items = [c.to_dict() for c in db_mod.search(provider, formula, limit, CFG)]
-                return self._json(200, {"ok": True, "items": items})
+                    page = db_mod.search_page(formula, limit=limit, offset=offset, cfg=CFG)
+                out = page.to_dict()
+                out["ok"] = True
+                out["key_configured"] = bool(CFG.db.mp_api_key)
+                return self._json(200, out)
             return self._json(404, {"ok": False, "error": "没有这个路径"})
         except PrepError as exc:
             # 用户输入/路径问题：400，并保持 JSON 形状；别让它变成 500 吓人一跳
@@ -404,6 +416,19 @@ class Handler(BaseHTTPRequestHandler):
                     dest = db_mod.download(cand, CFG, subdir=str(data.get("subdir") or ""),
                                            force=bool(data.get("force")))
                 return self._json(200, {"ok": True, "path": str(dest)})
+            if path == "/api/db/key":
+                # 保存 MP API key 到 vasp-prep.local.toml（本机私有文件，已 gitignore）
+                key = str(data.get("key") or "").strip()
+                if not key:
+                    raise PrepError("key 不能为空；要清除已保存的 key，"
+                                    "请直接编辑项目根目录的 vasp-prep.local.toml")
+                try:
+                    with _PREP_LOCK:
+                        config_mod.save_local_db_key(key)
+                        CFG.db.mp_api_key = key  # 立即生效，不用重启服务
+                except ValueError as exc:
+                    raise PrepError(str(exc)) from exc
+                return self._json(200, {"ok": True, "configured": True, "source": "local"})
             if path == "/api/db/import":
                 raw = str(data.get("path") or "").strip()
                 if not raw:

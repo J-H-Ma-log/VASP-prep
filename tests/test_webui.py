@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
 import unittest
@@ -256,28 +257,86 @@ class TestWeb(unittest.TestCase):
     def test_db_providers(self):
         status, body = self._get("/api/db/providers")
         self.assertEqual(status, 200)
-        ids = [p["id"] for p in json.loads(body)["providers"]]
-        self.assertIn("mp", ids)
-        self.assertIn("c2db", ids)
+        providers = json.loads(body)["providers"]
+        ids = [p["id"] for p in providers]
+        self.assertEqual(ids, ["mp"])  # v5 起 MP 是唯一数据源
+        self.assertIn("API key", providers[0]["label"])
+
+    def test_db_status(self):
+        # 隔离环境变量，避免本机真的设了 MP_API_KEY 干扰断言
+        saved = os.environ.pop("MP_API_KEY", None)
+        self.addCleanup(lambda: os.environ.__setitem__("MP_API_KEY", saved) if saved else None)
+        saved_key = webui.CFG.db.mp_api_key
+        self.addCleanup(setattr, webui.CFG.db, "mp_api_key", saved_key)
+        webui.CFG.db.mp_api_key = ""
+        status, body = self._get("/api/db/status")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(data["ok"])
+        self.assertFalse(data["configured"])
+        self.assertEqual(data["source"], "")
+        self.assertEqual(data["env_name"], "MP_API_KEY")
+        # 不论配置与否，接口都绝不能把 key 本身带出来
+        self.assertNotIn("key", data)
+        self.assertNotIn(str(saved_key or "x-key-value"), body)
+
+    def test_db_key_endpoint(self):
+        from vasp_core import config as config_mod
+        saved_file = config_mod.LOCAL_CONFIG_FILE
+        config_mod.LOCAL_CONFIG_FILE = self.tmp / "vasp-prep.local.toml"
+        saved_key = webui.CFG.db.mp_api_key
+        self.addCleanup(lambda: setattr(config_mod, "LOCAL_CONFIG_FILE", saved_file))
+        self.addCleanup(lambda: setattr(webui.CFG.db, "mp_api_key", saved_key))
+        status, data = self._post("/api/db/key", {"key": "web-test-key-42"})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["configured"])
+        self.assertEqual(data["source"], "local")
+        # 立即生效：内存里的 CFG 已带上 key
+        self.assertEqual(webui.CFG.db.mp_api_key, "web-test-key-42")
+        # 写到了 local 文件，而不是仓库里的 vasp-prep.toml
+        text = config_mod.LOCAL_CONFIG_FILE.read_text(encoding="utf-8")
+        self.assertIn('mp_api_key = "web-test-key-42"', text)
+        # 空 key 拒绝
+        status, data = self._post("/api/db/key", {"key": ""})
+        self.assertEqual(status, 400)
+        self.assertIn("不能为空", data["error"])
+        # 带空白/换行的 key 拒绝（save 的校验）
+        status, data = self._post("/api/db/key", {"key": "bad key\n"})
+        self.assertEqual(status, 400)
 
     def test_db_search_and_download(self):
-        # 不联网：把 search/download 换成假函数，只验证路由、JSON 形状与参数透传
-        orig_search, orig_download = webui.db_mod.search, webui.db_mod.download
-        webui.db_mod.search = lambda provider, formula, limit, cfg: [
-            webui.db_mod.Candidate(provider="mp", id="mp-1", formula=formula, nsites=2)]
+        # 不联网：把 search_page/download 换成假函数，只验证路由、JSON 形状与参数透传
+        from vasp_core.db import Candidate, SearchPage
+        orig_page, orig_download = webui.db_mod.search_page, webui.db_mod.download
+
+        def fake_search_page(formula, limit=20, offset=0, cfg=None):
+            self.assertEqual(formula, "Cu")
+            return SearchPage(items=[Candidate(provider="mp", id="mp-1", formula=formula, nsites=2)],
+                              total=57, offset=offset, limit=limit)
+
+        webui.db_mod.search_page = fake_search_page
         webui.db_mod.download = lambda cand, cfg, **kw: self.tmp / "materials" / "mp_mp-1"
         try:
-            status, body = self._get("/api/db/search?provider=mp&formula=Cu")
+            status, body = self._get("/api/db/search?provider=mp&formula=Cu&offset=0")
             self.assertEqual(status, 200)
-            items = json.loads(body)["items"]
-            self.assertEqual(items[0]["id"], "mp-1")
-            self.assertEqual(items[0]["nsites"], 2)
+            data = json.loads(body)
+            self.assertEqual(data["items"][0]["id"], "mp-1")
+            self.assertEqual(data["items"][0]["nsites"], 2)
+            self.assertEqual(data["total"], 57)
+            self.assertIn("key_configured", data)
 
             status, data = self._post("/api/db/download", {"provider": "mp", "id": "mp-1"})
             self.assertEqual(status, 200, data)
             self.assertTrue(data["path"].endswith("mp_mp-1"))
+
+            # 只支持 mp：其它 provider 一律 400（_get 遇 4xx 直接抛 HTTPError）
+            import urllib.error
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._get("/api/db/search?provider=oqmd&formula=Cu")
+            self.assertEqual(ctx.exception.code, 400)
+            self.assertIn("只支持", ctx.exception.read().decode("utf-8"))
         finally:
-            webui.db_mod.search, webui.db_mod.download = orig_search, orig_download
+            webui.db_mod.search_page, webui.db_mod.download = orig_page, orig_download
 
     def test_db_import_endpoint(self):
         # 真导入一个 POSCAR（不联网、不需要 pymatgen）

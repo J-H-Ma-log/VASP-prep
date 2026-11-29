@@ -54,10 +54,11 @@ python -m vasp_core db -h      # 数据库
 
 ```
 vasp-prep/
-├── 启动网页.bat              # 双击启动（自动找 chgnet_env，开浏览器）
-├── CHANGELOG.md              # v1→v4 版本历史
+├── 启动网页.bat              # 双击启动（自动找 Python 的绝对路径，开浏览器）
+├── CHANGELOG.md              # v1→v4.1 版本历史
 ├── .gitignore                # 运行产物不进版本库
-├── webui_launcher.py         # 嵌入式 Python 的垫片（把项目根塞进 sys.path）
+├── webui_launcher.py         # 启动垫片（把项目根塞进 sys.path）
+├── tools/detect_python.bat   # 找解释器：只返回 python.exe 的绝对路径
 ├── web/index.html            # 网页（单文件，无框架）
 ├── vasp-prep.toml            # 配置：路径 / 模型 / 端口 / 隐私档
 ├── vasp_core/
@@ -384,9 +385,29 @@ ollama list          # 确认模型名
 
 ### 12.4 为什么网页要一个 `webui_launcher.py`
 
-`chgnet_env` 是 Windows 嵌入式 Python：`sys.path` 被 `._pth` 钉死，`python -m vasp_core.webui`
-会报 `ModuleNotFoundError`，`PYTHONPATH` 也被忽略。运行 `.py` 文件时脚本目录自动进
-`sys.path[0]`，所以用 5 行垫片接管入口。系统 Python 无此问题。
+早期的 `chgnet_env` 是 Windows 嵌入式 Python：`sys.path` 被 `._pth` 钉死，
+`python -m vasp_core.webui` 会报 `ModuleNotFoundError`，`PYTHONPATH` 也被忽略。
+运行 `.py` 文件时脚本目录自动进 `sys.path[0]`，所以用一个 29 行的垫片接管入口。
+系统 Python 没有这个问题，但垫片保留着，两种解释器共用同一套启动流程。
+
+### 12.5 启动脚本怎么找 Python（v4.1 起）
+
+`start_webui.bat` / `启动终端.bat` 不再写死解释器路径，也不再退回裸词 `python`，
+而是 `call tools\detect_python.bat`，按下面的顺序找**绝对路径**：
+
+| 顺序 | 位置 | 什么时候用 |
+|---|---|---|
+| ① | 环境变量 `VASP_PREP_PYTHON` | 想强制指定某个解释器 |
+| ② | 项目根目录的 `python_path.txt`（一行） | 不想动系统环境，最省事 |
+| ③ | `..\chgnet_env\python\python.exe` | 老拷贝里还可能存在 |
+| ④ | 注册表 `HKCU`/`HKLM\Software\Python\PythonCore` | 正常安装的 Python |
+| ⑤ | `py.exe -3` | 有官方启动器 |
+| ⑥ | `where python` | PATH 干净时 |
+| ⑦ | `D:\Scientific Exploration Tools\Python`、`%LOCALAPPDATA%\Programs\Python\Python3*` 等 | 兜底 |
+
+> 为什么不信裸词 `python`：cmd 是**按 PATH 顺序逐个目录**找命令的。只要 PATH 里混进一个
+> 带引号的非法条目（比如 `C:\...\Xshell 8"`），cmd 在那里就停了，后面所有目录都搜不到——
+> 于是明明装了 Python 也报 `'"python"' is not recognized`。改成绝对路径后，PATH 怎么坏都不影响启动。
 
 ---
 
@@ -409,8 +430,9 @@ ollama list          # 确认模型名
 ### 13.2 换到另一台电脑（3 步）
 
 1. 拷整个 `vasp-prep` 目录（含 `web/`、`docs/`、`vasp-prep.toml`）；
-2. 装 Python 3.10+；要做"切表面/加吸附质"再装 `pip install pymatgen ase`（或复制 `chgnet_env`）；
-3. 双击 `启动网页.bat`（它优先找 `../chgnet_env/python/python.exe`，找不到用系统 python）。
+2. 装 Python 3.11+；要做"切表面/加吸附质"再装 `pip install pymatgen ase`；
+3. 双击 `启动网页.bat`。它会自己找解释器（找不到就把 `python.exe` 的完整路径写进
+   `python_path.txt`，或设 `VASP_PREP_PYTHON`），详见 §12.5。
 
 Windows/macOS/Linux 都一样：**不需要 root、不开外网端口、不写系统目录**。
 

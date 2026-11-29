@@ -1,8 +1,32 @@
-# 版本历史（v1 → v4.1）
+﻿# 版本历史（v1 → v4.1.1）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v4.1.1 — 启动脚本不再依赖 PATH（2026-11-29）
+
+**修复**
+
+- 双击 `启动网页.bat` / `启动终端.bat` 报 `'"python"' is not recognized`、程序起不来：
+  - 根因一：脚本写死 `..\chgnet_env\python\python.exe`（旧内嵌环境已被移走），找不到就退回裸词 `python`，
+    而 `"%PY%"` 带引号时 cmd 不会按 PATH 搜索，必然失败；
+  - 根因二：Windows 的 PATH 里混进了一个带引号的非法条目（`C:\...\Xshell 8"`），
+    cmd 按 PATH 逐项搜索时在那里就停了，它后面的目录（包括 Python）全都找不到——
+    所以"在别的窗口里 `python` 能用、双击 bat 却不行"。
+- 新增 `tools/detect_python.bat`：只返回 `python.exe` 的**绝对路径**，按 7 级顺序查找
+  （`VASP_PREP_PYTHON` → `python_path.txt` → `..\chgnet_env` → 注册表 HKCU/HKLM →
+  `py.exe -3` → `where python`（每个候选真跑一次，自动跳过 Microsoft Store 别名）→ 常见安装目录）。
+- 两个启动脚本改为 `call tools\detect_python.bat`；找不到时打印三种自救办法（安装 / `python_path.txt` / 环境变量），
+  并提示"PATH 里可能有引号"这一常见原因。
+- `.gitignore` 增加 `python_path.txt`（本机路径，不进版本库）。
+
+**验证**
+
+- `detect_python.bat` 三个分支实测：注册表命中、`python_path.txt` 生效、`VASP_PREP_PYTHON` 指向坏路径时自动回退。
+- 双击链路实测：`start_webui.bat` 打印 `[1/2] Python: D:\...\python.exe`、`version 3.14.6`、`[2/2]`，
+  `GET /api/status` 返回 `ok=true`。
+- 全量 6 模块 153 项测试 `OK`。
 
 ## v4.1.0 — 精度对齐 MP + 数据库只留 MP 官方 API（2026-11-29）
 

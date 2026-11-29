@@ -98,15 +98,32 @@ def vec_len(a: list[float]) -> float:
 
 
 def _fmt(x: float) -> str:
-    """统一数字格式：10 位小数，去掉 -0.0000000000。
+    """人类可读描述用的数字格式：10 位小数，去掉 -0.0000000000。
 
     【因】diff 要稳定，否则同一个结构每次写出来小数位不同，人看不出改了啥
     【坑】用 str(float) 会写 0.30000000000000004 这种丑数
+    【注意】只用于日志/操作描述（op_add_atom、op_strain 的说明文字），
+            POSCAR 文件本体一律走 _fmt16（16 位，与 MP 下载件对齐）。
     """
     if abs(x) < 5e-11:
         x = 0.0
     s = f"{x:.10f}".rstrip("0").rstrip(".")
     return s if s not in ("", "-0") else "0"
+
+
+def _fmt16(x: float) -> str:
+    """POSCAR 数值统一格式：固定 16 位小数（与 MP 官网下载件一致）。
+
+    【因】MP 官网下载的 POSCAR 由 pymatgen 生成，晶格/坐标/速度都是固定 16 位
+          小数（如 6.5464827899999998）；用户要求 vasp-prep 的输出与它对齐。
+    【坑】-0.0 会写成 "-0.0000000000000000"，先 +0.0 归一成正 0（IEEE 约定
+          -0.0 + 0.0 == +0.0，其它值加 0.0 严格不变）；
+          去掉尾 0 的旧写法会把 2.0 写成整数 2、把 0.0 写成 0，弃用。
+          %.16f 的绝对舍入误差 ≤ 5e-17，晶格（Å 量级）与分数坐标写出的值
+          用 float(token) 读回即还原为同一个 double，对 VASP 足够。
+    """
+    x = x + 0.0
+    return f"{x:.16f}"
 
 
 def _is_int_token(tok: str) -> bool:
@@ -457,7 +474,7 @@ def write_poscar_text(st: Structure, comment: str | None = None) -> str:
     lines.append("1.0")
     L = st.lattice
     for row in L:
-        lines.append("  " + "  ".join(_fmt(x) for x in row))
+        lines.append("  " + "  ".join(_fmt16(x) for x in row))
 
     if st.species is not None:
         lines.append("  " + "  ".join(st.species))
@@ -473,7 +490,7 @@ def write_poscar_text(st: Structure, comment: str | None = None) -> str:
             xyz = f
         else:
             xyz = vec_mat(f, L)
-        line = "  " + "  ".join(_fmt(x) for x in xyz)
+        line = "  " + "  ".join(_fmt16(x) for x in xyz)
         if st.selective:
             flags = st.flags[i] if st.flags else [False, False, False]
             line += "   " + "   ".join("T" if b else "F" for b in flags)
@@ -486,7 +503,7 @@ def write_poscar_text(st: Structure, comment: str | None = None) -> str:
     if st.velocities is not None and len(st.velocities) == st.natoms:
         lines.append("")
         for v in st.velocities:
-            lines.append("  " + "  ".join(_fmt(x) for x in v))
+            lines.append("  " + "  ".join(_fmt16(x) for x in v))
 
     if st.tail:
         lines.extend(st.tail)

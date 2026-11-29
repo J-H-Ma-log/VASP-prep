@@ -17,6 +17,7 @@
 """
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -149,6 +150,86 @@ class TestPoscar(Base):
         bad = POSCAR_CU.replace("  Cu\n  1\n", "  Cu\n  2\n")
         with self.assertRaises(StructureError):
             read_poscar(self.write("POSCAR", bad))
+
+    # ---- 写出格式：所有数值固定 16 位小数（与 MP 下载件对齐，bug 修复）----
+
+    NUM16 = re.compile(r"^-?\d+\.\d{16}$")
+
+    def _assert_all_nums_16(self, text: str) -> None:
+        """按 write_poscar_text 的固定布局逐段校验：注释/scale/元素行/计数行
+        跳过（它们本来就不是 16 位小数），晶格、坐标、速度逐 token 检查。"""
+        lines = text.splitlines()
+        # 布局：0 注释 / 1 scale / 2-4 晶格 / 5 元素 / 6 计数 / (Selective dynamics) / 关键字
+        self.assertEqual(lines[1].strip(), "1.0")
+        for i in range(2, 5):
+            toks = lines[i].split()
+            self.assertEqual(len(toks), 3, msg=f"晶格第 {i - 1} 行应有 3 个数：{lines[i]!r}")
+            for t in toks:
+                self.assertRegex(t, self.NUM16, msg=f"晶格第 {i - 1} 行 token {t!r} 不是 16 位小数")
+        # 找到 Direct/Cartesian 关键字行，其后是坐标行（可能带 T/F 尾巴）
+        start = 7
+        while lines[start].split()[0] not in ("Direct", "Cartesian"):
+            start += 1
+        i = start + 1
+        checked = 0
+        while i < len(lines) and lines[i].strip():  # 坐标块：到空行/结尾为止
+            for t in lines[i].split():
+                if t in ("T", "F"):
+                    continue
+                self.assertRegex(t, self.NUM16, msg=f"坐标第 {i + 1} 行 token {t!r} 不是 16 位小数")
+                checked += 1
+            i += 1
+        while i < len(lines):  # 速度块：空行之后
+            if lines[i].strip():
+                for t in lines[i].split():
+                    self.assertRegex(t, self.NUM16, msg=f"速度第 {i + 1} 行 token {t!r} 不是 16 位小数")
+                    checked += 1
+            i += 1
+        self.assertGreater(checked, 0)
+
+    def test_write_poscar_16_decimals(self):
+        """旧 _fmt 是 10 位 + rstrip("0")，会写出 6.54648279 甚至整数 0/-1；
+        新格式必须与 MP 下载件一致：每个数值都是固定 16 位小数。"""
+        st = read_poscar(self.write("POSCAR", POSCAR_CU))
+        text = write_poscar_text(st)
+        self._assert_all_nums_16(text)
+        self.assertNotIn("-0.0000000000000000", text)
+        # 读回后体积与元素一致（16 位精度下应精确相等）
+        st2 = read_poscar(self.write("POSCAR2", text))
+        self.assertEqual(st2.volume(), st.volume())
+        self.assertEqual(st2.atom_species(), st.atom_species())
+
+    def test_write_poscar_negative_zero_normalized(self):
+        """-0.0 必须写成 0.0000000000000000，不能带负号。"""
+        st = read_poscar(self.write("POSCAR", POSCAR_CU))
+        st.set_frac([[0.0, 0.5, 0.25]])
+        st.coords[0][0] = -0.0
+        text = write_poscar_text(st)
+        self.assertNotIn("-0.0000000000000000", text)
+        self.assertIn("0.0000000000000000", text)
+
+    def test_supercell_output_16_decimals(self):
+        """扩胞（bug 1 的现场）后写出的晶格也要是 16 位小数，且数值精确。"""
+        st = read_poscar(self.write("POSCAR", POSCAR_CU))
+        st2, _ = op_supercell(st, [2, 1, 1])
+        text = write_poscar_text(st2)
+        self._assert_all_nums_16(text)
+        st3 = read_poscar(self.write("POSCAR2", text))
+        self.assertEqual(st3.counts, st2.counts)
+        self.assertEqual(st3.lattice[0][0], st2.lattice[0][0])
+        self.assertEqual(st3.lattice[0][0], 2 * st.lattice[0][0])
+
+    def test_flags_and_velocities_16_decimals(self):
+        """Selective dynamics + 速度块同时存在时：空行保留、数值 16 位。"""
+        st = read_poscar(self.write("POSCAR", POSCAR_SEL))
+        st.velocities = [[0.01, -0.02, 0.03], [0.0, 0.0, 0.0]]
+        text = write_poscar_text(st)
+        self.assertIn("Selective dynamics", text)
+        self.assertIn("\n\n", text)  # 速度块前的空行不能丢
+        self._assert_all_nums_16(text)
+        st2 = read_poscar(self.write("P2", text))
+        self.assertEqual(st2.flags, st.flags)
+        self.assertEqual(st2.velocities, st.velocities)
 
 
 class TestOps(Base):

@@ -1,8 +1,38 @@
-# 版本历史（v1 → v4）
+# 版本历史（v1 → v4.1）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v4.1.0 — 精度对齐 MP + 数据库只留 MP 官方 API（2026-11-29）
+
+**破坏性变更**
+
+- 数据库页/命令**只保留 Materials Project**，且**只走官方 API**（`api.materialsproject.org`），必须配置 API key：
+  - 不再支持 OQMD / AFLOW / 2Dmatpedia 检索，也不再走免 key 的 OPTIMADE 公共端点；
+  - 本机导出的 CIF/POSCAR/zip 仍可用「导入」（ICSD、Materials Cloud 等走这里，不受影响）。
+- POSCAR 数值输出改为**固定 16 位小数**（晶格、坐标、速度），与 MP 官网下载件（pymatgen 生成）一致；
+  之前的 10 位 + 去尾零会写出 `0`、`-1` 这类整数，读回时可能被认为格式不规范。
+
+**新增**
+
+- MP API key 的三种配置方式（优先级从高到低）：环境变量 `MP_API_KEY` → 网页「数据库」页保存（写 `vasp-prep.local.toml`，已加 `.gitignore`）→ 手编 `vasp-prep.local.toml` 的 `[db].mp_api_key`。
+  - 新增 `GET /api/db/status`（是否已配置、来源）、`POST /api/db/key`（保存 key）；key 不会回显到页面、不会进 git。
+- 检索分页：`/api/db/search` 支持 `limit`/`offset` 并返回 `total`；网页带「上一页/下一页」与「第 X–Y 条 / 共 Z 条」。
+- 化学式按 Hill 序自动换算后查询（`LiFePO4` → `FeLiO4P`），无结果且多元素时用 `chemsys` 兜底；
+  `_sort_fields=material_id` 固定顺序，参数被拒时自动降级。
+- 网络健壮性：401 兼容旧 key（改用 `?API_KEY=`）；429/5xx/断连按 1s/2s/4s 退避重试 3 次。
+
+**修复**
+
+- 扩胞等流程产出的 POSCAR 小数位数不足、尾零被截断（用户报告）。
+- 数据库检索"只有 4–6 条、且与化学式无关"：旧实现用用户原样化学式做 `chemical_formula_reduced` 精确匹配（MP 存 Hill 序，必然 0 条），退回宽查后再用本地 Hill 式二次过滤，导致只剩前几条宽查结果（用户报告）。
+
+**验证**
+
+- `python -m unittest discover -s tests` → 153 项全部通过（`tests/test_tools.py` 的 McpTests 需写仓库外目录，沙箱下预存失败，与本次无关）。
+- 扩胞真实验收：mp-1434 做 2×1×1 → 6 原子，晶格/坐标逐 token 匹配 `^-?\d+\.\d{16}$`。
+- 无 key 验收：`db.search("MoS2", …)` 直接报错指出申请地址，且**零网络请求**。
 
 ## 文档补充 — 逐行讲代码 + 逻辑树（2026-11-12/13）
 

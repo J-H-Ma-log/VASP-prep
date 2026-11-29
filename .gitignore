@@ -28,3 +28,5 @@ PkgExplorerPlugin.dll.log
 .idea/
 Thumbs.db
 desktop.ini
+# 本机解释器路径（由用户自己写，不进版本库）
+python_path.txt

@@ -10,7 +10,7 @@
     python -m vasp_core chat       # 终端版
     python -m vasp_core prep 配方.json
     python -m vasp_core batch --root D:\\models --text "扩成 2x2x1"
-    python -m vasp_core db search --provider mp --formula MoS2
+    python -m vasp_core db search --formula MoS2
 """
 from __future__ import annotations
 
@@ -28,13 +28,13 @@ USAGE = """VASP 前处理 · 统一入口
   chat         终端交互版（一步一步问）
   prep         执行一个配方 JSON（默认只试算，加 --write 才落盘）
   batch        批量：扫描材料、参数扫描、全部写入
-  db           数据库检索 / 下载 / 导入（MP、OQMD、AFLOW、2Dmatpedia）
+  db           数据库检索 / 下载 / 导入（仅 Materials Project，需 API key）
 
 例子：
   python -m vasp_core webui
   python -m vasp_core prep my_recipe.json --json
   python -m vasp_core batch --root D:\\models --text "扩成 2x2x1" --ivdw 0,11 --write
-  python -m vasp_core db search --provider mp --formula MoS2 --limit 5
+  python -m vasp_core db search --formula MoS2 --limit 5 --offset 0
 
 每个子命令都支持 `-h`，例如：python -m vasp_core batch -h
 """

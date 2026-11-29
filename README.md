@@ -74,11 +74,11 @@ vasp-prep/
 │   ├── llm.py                # 探测 Ollama / 调 chat / 约束 JSON / trace
 │   ├── service.py            # 预览与写入的共用逻辑（网页与终端都调它）
 │   ├── batch.py              # 批量：扫描材料 / 参数扫描 / 批次统计（v3）
-│   ├── db.py                 # 数据库检索与下载：MP/OQMD/AFLOW/2Dmatpedia（v4）
+│   ├── db.py                 # 数据库检索与下载：仅 Materials Project 官方 API（v5，需 key）
 │   ├── paths.py              # 统一目录规则：runs/batches/materials/imports/cache
 │   ├── webui.py              # 本地网页服务（127.0.0.1:8765）
 │   ├── chat.py               # 终端交互版
-│   ├── config.py             # 读 vasp-prep.toml + 环境变量覆盖
+│   ├── config.py             # 读 vasp-prep.toml + vasp-prep.local.toml + 环境变量覆盖
 │   ├── ml.py / verify.py     # 可选：CHGNet 预弛豫、OUTCAR 判收敛（默认不启用）
 │   ├── cluster.py            # 可选：scp/qsub 上传提交（默认不启用）
 │   └── backends/             # 可选后端：pymatgen（切面/对称性）、ase（吸附/弛豫）
@@ -91,7 +91,7 @@ vasp-prep/
 ├── batches/                  # 批量输出（运行时创建）
 ├── materials/                # 数据库下载 / 导入的结构（运行时创建）
 ├── imports/                  # 手动导入区（选项，可完全不用）
-├── cache/                    # 2Dmatpedia 等检索缓存（运行时创建）
+├── cache/                    # 检索/导入缓存（运行时创建；v5 数据库已不需要）
 └── docs/                     # 架构与流程、网页使用、工作流、批量处理、数据库下载、Git与PyCharm新手
 ```
 
@@ -475,31 +475,45 @@ batches\<批次名>\<材料名>\{POSCAR,INCAR,KPOINTS,INCAR.diff,change_report.m
 
 ---
 
-## 15. 数据库下载与导入（v4）
+## 15. 数据库下载与导入（v5，仅 Materials Project）
 
-一句话：**按化学式检索，下载成 `materials\<库>_<id>\POSCAR`**，下载目录可直接当批量根目录。
+一句话：**按化学式检索 MP，下载成 `materials\mp_<id>\POSCAR`**（数值 16 位小数，和官网下载件一致），下载目录可直接当批量根目录。
 
-| 库 | 方式 |
-|---|---|
-| Materials Project / OQMD | 免 key 直连（OPTIMADE），检索 + 下载 |
-| AFLOW | 检索，给官网链接，手动下载后导入 |
-| 2Dmatpedia | 首次下载整库缓存，本地检索 |
-| C2DB / ICSD / Materials Cloud / 中科院二维铁电库 | 官网导出 CIF/POSCAR/zip → 「导入」 |
+**v5 起检索与下载只支持 Materials Project 官方 API，且必须配 API key**
+（在 <https://materialsproject.org/api> 免费注册即得）。此前的 OPTIMADE /
+OQMD / AFLOW / 2Dmatpedia 通道已移除——MP 官方 API 才有稳定的结果总数与分页。
+
+### 15.0 配 API key（一次性）
+
+三选一，优先级：环境变量 > `vasp-prep.local.toml` > 无。
+
+1. 网页「数据库」页签顶部粘贴 key 点「保存 key」——写入仓库旁的
+   `vasp-prep.local.toml`（已在 `.gitignore`，不会进 git）。
+2. 设环境变量 `MP_API_KEY`。
+3. 手动编辑 `vasp-prep.local.toml`：
+
+   ```toml
+   [db]
+   mp_api_key = "你的key"
+   ```
 
 ### 15.1 网页
 
-「数据库」页签：选库 → 填化学式（如 `MoS2`）→ 检索 → 对可下载的行点「下载」；
+「数据库」页签：填化学式（如 `MoS2`、`LiFePO4`，写常规写法即可，程序自动按
+Hill 规则换算）→ 检索 → 每页 20 条，可翻页；对行点「下载」。
 本地导出的文件在下方「导入」框里选路径即可。
 
 ### 15.2 命令行
 
 ```bash
-python -m vasp_core.db search --provider mp --formula MoS2 --limit 10
-python -m vasp_core.db download --provider mp --id mp-2815 --subdir 二维材料
-python -m vasp_core.db import --path D:\exported\c2db
+python -m vasp_core.db search --formula MoS2 --limit 10
+python -m vasp_core.db search --formula MoS2 --limit 20 --offset 20   # 翻页
+python -m vasp_core.db download --id mp-2815 --subdir 二维材料
+python -m vasp_core.db import --path D:\exported\icsd
 ```
 
-每个下载目录都带 `SOURCE.json`（库、id、URL、时间、许可），半年后也查得清来源。
+每个下载目录都带 `SOURCE.json`（库、id、URL、时间、许可 CC BY 4.0），半年后也查得清来源；
+key 只用于请求头，不会写进 `SOURCE.json`。
 
 细节与许可说明：`docs\数据库下载.md`。
 

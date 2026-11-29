@@ -30,6 +30,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,6 +39,9 @@ from pathlib import Path
 # 这样无论从哪个目录启动 python，行为都一致。
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_FILE = ROOT / "vasp-prep.toml"
+# 本机私有配置（key 之类不该进仓库的东西）。已加入 .gitignore；
+# 后读、逐键覆盖 vasp-prep.toml 的同名键。
+LOCAL_CONFIG_FILE = ROOT / "vasp-prep.local.toml"
 
 
 @dataclass
@@ -68,17 +72,17 @@ class BatchConfig:
 
 @dataclass
 class DbConfig:
-    """数据库检索/下载。
+    """数据库检索/下载：只支持 Materials Project 官方 API（需要 API key）。
 
-    api_key 一律不写进配置文件：走环境变量（C2DB_API_KEY），避免把 key 提交进仓库。
+    key 的优先级：环境变量 MP_API_KEY > vasp-prep.local.toml 的 [db].mp_api_key。
+    仓库里的 vasp-prep.toml **不要**写 key（会被提交）；本机 key 一律放
+    vasp-prep.local.toml（已在 .gitignore）或环境变量。
     """
 
     timeout: int = 30
-    c2db_api_key_env: str = "C2DB_API_KEY"
-    mp_optimade: str = "https://optimade.materialsproject.org/v1"
-    oqmd_optimade: str = "https://oqmd.org/optimade/v1"
-    aflow_aflux: str = "https://aflow.org/API/aflux/"
-    twodmatpedia_db: str = "http://www.2dmatpedia.org/static/db.json.gz"
+    mp_api: str = "https://api.materialsproject.org"
+    mp_api_key_env: str = "MP_API_KEY"   # key 的环境变量名（一般不用改）
+    mp_api_key: str = ""                 # 运行时注入；默认从 env / local.toml 读
 
 
 @dataclass
@@ -152,15 +156,16 @@ def _env_override(cfg: Config) -> Config:
     # 无浏览器环境（服务器/自动化测试）用 VASP_PREP_NO_BROWSER=1 关掉自动打开
     if os.environ.get("VASP_PREP_NO_BROWSER"):
         cfg.ui.auto_open = False
+    # MP：端点可覆盖；key 优先级 = 环境变量 > local.toml（后者已在 load 里套好）
+    if v := os.environ.get("VASP_PREP_MP_API"):
+        cfg.db.mp_api = v.rstrip("/")
+    if v := os.environ.get(cfg.db.mp_api_key_env):
+        cfg.db.mp_api_key = v.strip()
     return cfg
 
 
-def load(path: str | Path | None = None) -> Config:
-    """读配置。传 path 可指定文件；默认读项目根目录的 vasp-prep.toml。"""
-    p = Path(path).expanduser().resolve() if path else CONFIG_FILE
-    data = _load_toml(p)
-    cfg = Config(source_file=p if p.exists() else None)
-
+def _apply_data(cfg: Config, data: dict) -> None:
+    """把一份 TOML 解析结果逐键套到 cfg 上（键不存在就用 cfg 现值）。"""
     pa = data.get("paths", {})
     cfg.paths.default_source = str(pa.get("default_source", cfg.paths.default_source))
     cfg.paths.default_output = str(pa.get("default_output", cfg.paths.default_output))
@@ -176,10 +181,9 @@ def load(path: str | Path | None = None) -> Config:
 
     db = data.get("db", {})
     cfg.db.timeout = int(db.get("timeout", cfg.db.timeout))
-    cfg.db.mp_optimade = str(db.get("mp_optimade", cfg.db.mp_optimade))
-    cfg.db.oqmd_optimade = str(db.get("oqmd_optimade", cfg.db.oqmd_optimade))
-    cfg.db.aflow_aflux = str(db.get("aflow_aflux", cfg.db.aflow_aflux))
-    cfg.db.twodmatpedia_db = str(db.get("twodmatpedia_db", cfg.db.twodmatpedia_db))
+    cfg.db.mp_api = str(db.get("mp_api", cfg.db.mp_api)).rstrip("/")
+    cfg.db.mp_api_key_env = str(db.get("mp_api_key_env", cfg.db.mp_api_key_env))
+    cfg.db.mp_api_key = str(db.get("mp_api_key", cfg.db.mp_api_key))
 
     ll = data.get("llm", {})
     cfg.llm.enabled = bool(ll.get("enabled", cfg.llm.enabled))
@@ -194,7 +198,66 @@ def load(path: str | Path | None = None) -> Config:
     cfg.ui.port = int(ui.get("port", cfg.ui.port))
     cfg.ui.auto_open = bool(ui.get("auto_open", cfg.ui.auto_open))
 
+
+def load(path: str | Path | None = None) -> Config:
+    """读配置。默认 vasp-prep.toml，再叠加 vasp-prep.local.toml（本机私有，键覆盖）。
+
+    传 path 可指定主文件（测试用）；local 文件只在它是"另一份文件"时才叠加。
+    """
+    p = Path(path).expanduser().resolve() if path else CONFIG_FILE
+    cfg = Config(source_file=p if p.exists() else None)
+    _apply_data(cfg, _load_toml(p))
+    if LOCAL_CONFIG_FILE.exists() and LOCAL_CONFIG_FILE.resolve() != p:
+        _apply_data(cfg, _load_toml(LOCAL_CONFIG_FILE))
     return _env_override(cfg)
+
+
+def save_local_db_key(api_key: str) -> Path:
+    """把 MP API key 写进 vasp-prep.local.toml 的 [db].mp_api_key（本机文件，不入库）。
+
+    只做"单键替换/追加"，不做通用 TOML 序列化：保留文件里其它行和注释。
+    """
+    key = (api_key or "").strip()
+    if not key or len(key) > 256 or any(c.isspace() for c in key):
+        raise ValueError("MP API key 不能为空，且不能含空白字符（长度 1-256）")
+    if LOCAL_CONFIG_FILE.exists():
+        lines = LOCAL_CONFIG_FILE.read_text(encoding="utf-8").splitlines()
+    else:
+        lines = []
+    # 找已有的 [db] 段与段内的 mp_api_key 行；没有就记录插入位置
+    in_db = False
+    db_start = -1
+    key_line = -1
+    insert_at = -1  # [db] 段内"最后一个键行"之后
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_db = (s == "[db]")
+            if in_db:
+                db_start = i
+                insert_at = -1
+            continue
+        if not in_db or not s or s.startswith("#"):
+            continue
+        insert_at = i + 1  # 顺序扫描，始终指向当前最后一个键行之后
+        if s.split("=")[0].strip() == "mp_api_key":
+            key_line = i
+    new_line = f"mp_api_key = {json.dumps(key)}"
+    if key_line >= 0:
+        lines[key_line] = new_line
+    elif db_start >= 0:
+        lines.insert(insert_at if insert_at > db_start else db_start + 1, new_line)
+    else:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append("[db]")
+        lines.append(new_line)
+    LOCAL_CONFIG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(LOCAL_CONFIG_FILE, 0o600)  # Windows 上常被忽略，失败不致命
+    except OSError:
+        pass
+    return LOCAL_CONFIG_FILE
 
 
 def as_dict(cfg: Config) -> dict:
@@ -215,4 +278,8 @@ def as_dict(cfg: Config) -> dict:
                 "model": cfg.llm.model, "privacy": cfg.llm.privacy,
                 "timeout": cfg.llm.timeout},
         "ui": {"host": cfg.ui.host, "port": cfg.ui.port, "auto_open": cfg.ui.auto_open},
+        # db 只给端点与"key 是否已配置"的布尔，永不输出 key 本身
+        "db": {"mp_api": cfg.db.mp_api,
+               "mp_api_key_env": cfg.db.mp_api_key_env,
+               "mp_api_key_set": bool(cfg.db.mp_api_key)},
     }

@@ -14,6 +14,9 @@ cache/
 .tmp_dialog/
 .tmp_build/
 
+# 本机私有配置（MP API key 等敏感信息，绝不进版本库）
+vasp-prep.local.toml
+
 # 日志 / 审计 / 诊断
 llm_trace.jsonl
 *.log

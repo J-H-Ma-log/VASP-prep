@@ -1,26 +1,31 @@
-"""数据库检索与下载（v4）：把 ICSD/AFLOW/OQMD/MP/C2DB/2Dmatpedia… 的结构变成 POSCAR。
+"""数据库检索与下载（v5）：只支持 Materials Project 官方 API（需要 API key）。
 
 【它做什么】
-    1) 按化学式（或元素组合）去公开数据库检索候选结构；
-    2) 选中一个候选，下载成 `materials\\<provider>_<id>\\POSCAR`；
-    3) 记一份 `SOURCE.json`（来自哪个库、哪个 id、URL、下载时间、许可）。
-    下载下来的目录可以直接当"批量处理"的根目录用。
+    1) 按化学式去 MP 官方 API（api.materialsproject.org）检索候选结构，带分页与总数；
+    2) 选中一个候选，下载成 `materials\\mp_<id>\\POSCAR`（数值固定 16 位小数，
+       与 MP 官网下载件同一格式——都走 vasp_core.poscar 的写出路径）；
+    3) 记一份 `SOURCE.json`（id、URL、下载时间、许可）。下载下来的目录可以
+       直接当"批量处理"的根目录用。
 
 【它不做什么】
-    - 不做计算，不判断结构好坏；
-    - 不替你接受许可协议：ICSD / Materials Cloud / 中科院二维铁电库需要你自己登录导出，
-      再用 `import_folder()` 把导出的 CIF/POSCAR 转成统一格式；
-    - 不缓存整库（2Dmatpedia 除外：它的 db.json.gz 一次下载后可反复查）。
+    - 不支持 OQMD/AFLOW/2Dmatpedia/C2DB（v5 起移除；CIF/POSCAR 本地导入仍可用）；
+    - 没有 API key 时不做任何网络请求，也不会"静默回退"到旧的公开端点；
+    - 不做计算，不判断结构好坏。
 
-【为什么用 OPTIMADE 直连 MP/OQMD】
-    这两个库都提供公开的 OPTIMADE 端点，返回的字段里直接有
-    晶格矩阵 + 笛卡尔坐标 + 每个原子的元素，足以写 POSCAR，不需要 API key。
-    MP 的 `limit` 参数不被接受，必须用 `page_limit`（踩过坑，写在 _optimade_search 里）。
+【为什么必须走官方 API】
+    旧的公开 OPTIMADE 端点 `chemical_formula_reduced` 按 Hill 规则排序
+    （LiFePO4 → FeLiO4P），用户原样写式必然 0 条，随后落入元素宽查再本地
+    精筛，导致"库里 12 条只显示 4 条、其余全是垃圾"。官方 API 的
+    `formula=` 参数按 reduced formula 精确匹配且接受常规写法，`meta.total_doc`
+    给真实总数，`_skip/_limit` 给稳定分页。
+
+【鉴权】请求头 `X-API-KEY: <key>`（现行）；返回 401 时自动改用查询参数
+    `API_KEY=<key>` 再试一次（兼容旧版 key）。
 
 运行示例：
-    python -m vasp_core.db search --provider mp --formula MoS2
-    python -m vasp_core.db download --provider mp --id mp-2815
-    python -m vasp_core.db import --path D:\\exported_cifs
+    python -m vasp_core db search --formula MoS2 --limit 20
+    python -m vasp_core db download --id mp-1434
+    python -m vasp_core db import --path D:\\exported_cifs
 """
 
 from __future__ import annotations
@@ -28,8 +33,10 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import random
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,8 +46,9 @@ from datetime import datetime
 from pathlib import Path
 
 from . import paths as paths_mod
-from .config import ROOT, Config, load
+from .config import Config, load
 from .errors import PrepError
+from .poscar import Structure, write_poscar_text
 
 # 元素符号表：用来把 "MoS2" 拆成 ["Mo","S"]，不做化学式合法性校验（那是 pymatgen 的事）
 _ELEMENTS = {
@@ -54,7 +62,19 @@ _ELEMENTS = {
     "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm", "Md", "No", "Lr",
 }
 
-PROVIDERS = ("mp", "oqmd", "aflow", "2dmatpedia", "c2db", "import")
+PROVIDERS = ("mp",)
+
+# MP 请求重试：429/5xx/网络抖动时退避重试（1s/2s/4s + 0~0.3s 抖动）。
+_MP_MAX_ATTEMPTS = 3
+_MP_BACKOFF = (1.0, 2.0, 4.0)
+_KEY_MISSING_MSG = (
+    "MP 官方 API 需要 API key：到 https://materialsproject.org/api 免费申请，"
+    "然后在网页「数据库」页粘贴保存，或设置环境变量 MP_API_KEY"
+)
+_KEY_INVALID_MSG = (
+    "MP API key 无效或已过期：请到 https://materialsproject.org/api 重新生成，"
+    "在网页「数据库」页更新，或改环境变量 MP_API_KEY"
+)
 
 
 @dataclass
@@ -76,6 +96,24 @@ class Candidate:
             "nsites": self.nsites,
             "url": self.url,
             "extra": self.extra,
+        }
+
+
+@dataclass(frozen=True)
+class SearchPage:
+    """一页检索结果 + 全库命中总数（total 来自 MP 的 meta.total_doc，非本地裁剪）。"""
+
+    items: list[Candidate]
+    total: int
+    offset: int
+    limit: int
+
+    def to_dict(self) -> dict:
+        return {
+            "items": [c.to_dict() for c in self.items],
+            "total": self.total,
+            "offset": self.offset,
+            "limit": self.limit,
         }
 
 
@@ -111,11 +149,56 @@ def elements_of(formula: str) -> list[str]:
     return out
 
 
-def _http_get(url: str, timeout: int = 30, *, gzip_ok: bool = True) -> bytes:
-    """GET 一个 URL；把 HTTP 错误翻译成中文，避免网页上只看到 403/404。"""
+def parse_formula(formula: str) -> dict[str, int]:
+    """把 "LiFePO4" 解析成 {"Li":1,"Fe":1,"P":1,"O":4}（按出现顺序）。
+
+    切分规则与 elements_of 相同（双字母优先、CO≠Co）；每个元素后的数字可有
+    可无，缺省为 1。解析不出任何元素就报错。
+    """
+    s = re.sub(r"[^A-Za-z0-9]", "", formula or "")
+    out: dict[str, int] = {}
+    i = 0
+    while i < len(s):
+        two = s[i:i + 2]
+        one = s[i:i + 1]
+        nxt = s[i + 2:i + 3]
+        if len(two) == 2 and two in _ELEMENTS and not nxt.islower():
+            sym, i = two, i + 2
+        elif one in _ELEMENTS:
+            sym, i = one, i + 1
+        else:
+            i += 1
+            continue
+        j = i
+        while j < len(s) and s[j].isdigit():
+            j += 1
+        n = int(s[i:j]) if j > i else 1
+        out[sym] = out.get(sym, 0) + n
+        i = j
+    if not out:
+        raise PrepError(f"看不出化学式里的元素：{formula!r}（示例：MoS2、Bi2O3）")
+    return out
+
+
+class HttpError(PrepError):
+    """带 HTTP 状态码的 PrepError：让调用方能区分 401（key 问题）与 429/5xx（限流）。"""
+
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _http_get(url: str, timeout: int = 30, *, headers: dict | None = None,
+              gzip_ok: bool = True) -> bytes:
+    """GET 一个 URL；把 HTTP 错误翻译成中文，避免网页上只看到 403/404。
+
+    【坑】异常顺序：HTTPError 是 OSError 的子类，必须先接它；
+    连接被远端重置（ConnectionResetError）发生在读响应阶段，不走 URLError。
+    """
     req = urllib.request.Request(url, headers={
         "Accept": "application/json",
         "User-Agent": "vasp-prep/2.2 (+https://github.com/)",
+        **(headers or {}),
     })
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -124,95 +207,39 @@ def _http_get(url: str, timeout: int = 30, *, gzip_ok: bool = True) -> bytes:
                 data = gzip.decompress(data)
             return data
     except urllib.error.HTTPError as exc:
-        raise PrepError(f"数据库返回 HTTP {exc.code}：{url}") from exc
+        raise HttpError(exc.code, f"数据库返回 HTTP {exc.code}：{url}") from exc
     except urllib.error.URLError as exc:
         raise PrepError(f"连不上数据库（网络/代理/超时）：{exc.reason}") from exc
+    except OSError as exc:  # 含 ConnectionResetError / 读响应阶段断连
+        raise PrepError(f"连接中断（网络/代理问题）：{type(exc).__name__}") from exc
 
 
-def _http_json(url: str, timeout: int = 30):
-    raw = _http_get(url, timeout)
+def _http_json(url: str, timeout: int = 30, *, headers: dict | None = None) -> dict:
+    raw = _http_get(url, timeout, headers=headers)
     try:
         return json.loads(raw.decode("utf-8", errors="replace"))
     except json.JSONDecodeError as exc:
         raise PrepError(f"数据库返回的不是 JSON：{url}（{exc}）") from exc
 
 
-def _inv3(m: list[list[float]]) -> list[list[float]]:
-    """3×3 逆矩阵。写 POSCAR 要用它把笛卡尔坐标换成分数坐标。"""
-    a, b, c = m[0]
-    d, e, f = m[1]
-    g, h, i = m[2]
-    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
-    if abs(det) < 1e-12:
-        raise PrepError("晶格矩阵奇异（体积为 0），无法换算分数坐标")
-    return [
-        [(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det],
-        [(f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det],
-        [(d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det],
-    ]
-
-
-def _fmt(x: float) -> str:
-    return f"{x:.10f}"
-
-
-def poscar_from_optimade(entry: dict) -> str:
-    """把 OPTIMADE 的 structure 对象写成 POSCAR 文本。
-
-    【字段来源】attributes.lattice_vectors（3×3，行是晶格矢量）、
-    cartesian_site_positions、species_at_sites，都是 OPTIMADE 规范字段。
-    【坐标换算】POSCAR 用分数坐标：cart = frac @ L ⇒ frac = cart @ L⁻¹。
-    """
-    attrs = entry.get("attributes") or {}
-    lat = attrs.get("lattice_vectors")
-    cart = attrs.get("cartesian_site_positions")
-    species = attrs.get("species_at_sites")
-    if not lat or not cart or not species:
-        raise PrepError("这条 OPTIMADE 记录缺晶格/坐标/元素，无法转 POSCAR")
-    inv = _inv3([[float(x) for x in row] for row in lat])
-    fracs = []
-    for pos in cart:
-        x, y, z = (float(v) for v in pos)
-        fracs.append([
-            sum(x * inv[0][k] for k in range(3)),
-            sum(y * inv[1][k] for k in range(3)),
-            sum(z * inv[2][k] for k in range(3)),
-        ])
-    # 按元素分组（VASP 要求同元素连续），并保持"先出现的元素在前"
-    order: list[str] = []
-    for sym in species:
-        if sym not in order:
-            order.append(sym)
-    counts = [sum(1 for s in species if s == sym) for sym in order]
-    ordered_fracs: list[list[float]] = []
-    for target in order:
-        ordered_fracs.extend(frac for sym_i, frac in zip(species, fracs) if sym_i == target)
-
-    lines = [str(entry.get("id") or "optimade"), "1.0"]
-    lines += ["  ".join(_fmt(float(v)) for v in row) for row in lat]
-    lines.append("  ".join(order))
-    lines.append("  ".join(str(n) for n in counts))
-    lines.append("Direct")
-    lines += ["  ".join(_fmt(v) for v in frac) for frac in ordered_fracs]
-    return "\n".join(lines) + "\n"
-
-
-# ---------------------------------------------------------------- 各库检索
-
 def _norm_formula(s: str) -> str:
     """把化学式压成"只留字母+数字、小写"的串，用来宽松比较 MoS2 / S2Mo / mo s2。"""
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
 
-def _hill_formula(species: list[str]) -> str:
+def _hill_formula(species: list[str] | dict[str, int]) -> str:
     """按 Hill 规则拼化学式：有 C 时 C、H 在前，其余按字母序；数量 1 不写。
 
-    【为什么要自己算】OPTIMADE 的 chemical_formula_reduced 排序各家不一致，
-    直接字符串比会漏掉 "S2Mo" 这类写法；按原子算一遍再比最稳。
+    species 可以是逐原子元素列表（["Mo","S","S"]）或 {元素: 数量}。
+    【为什么要自己算】MP 的 reduced formula 按 Hill 规则排序（LiFePO4 →
+    FeLiO4P），把用户原样写的式子直接发过去会查不到；先按原子归一化再发。
     """
-    counts: dict[str, int] = {}
-    for s in species:
-        counts[s] = counts.get(s, 0) + 1
+    if isinstance(species, dict):
+        counts = dict(species)
+    else:
+        counts: dict[str, int] = {}
+        for s in species:
+            counts[s] = counts.get(s, 0) + 1
     keys = list(counts)
     if "C" in counts:
         keys.sort(key=lambda s: (s != "C", s != "H", s))
@@ -221,123 +248,171 @@ def _hill_formula(species: list[str]) -> str:
     return "".join(k + (str(counts[k]) if counts[k] > 1 else "") for k in keys)
 
 
-def _optimade_search(base: str, formula: str, limit: int, timeout: int) -> list[Candidate]:
-    """OPTIMADE 通用检索：MP 与 OQMD 共用。
+# ---------------------------------------------------------------- MP 官方 API
 
-    【坑】MP 端点拒绝 `limit=`，只认 `page_limit=`；元素过滤用
-    `filter=elements HAS ALL "Mo","S"`（OPTIMADE 语法）。
-    【为什么要二次过滤】元素过滤只能保证"含有这些元素"，MgMo2S2… 也会进来；
-    所以再按 Hill 化学式比一遍，有精确命中就只留精确的。
+def _mp_get(path: str, params: dict, cfg: Config,
+            timeout: float | None = None) -> dict:
+    """调 MP 官方 API：鉴权 + 限流重试，返回解析后的 JSON dict。
+
+    【鉴权】现行 key 走请求头 `X-API-KEY`；返回 401 时换查询参数 `API_KEY=`
+    再试（旧版 key 只认这种）。两种都 401 → key 无效/过期。
+    【重试】429 与 5xx、连接被重置/超时 → 指数退避重试，共 _MP_MAX_ATTEMPTS 次。
+    【安全】错误消息里绝不能带完整 URL——legacy 方式的 key 在查询参数里。
     """
-    els = elements_of(formula)
-    # 第一优先：按"还原化学式"精确查（MP/OQMD 都支持 chemical_formula_reduced）。
-    # 精确查不到（用户写成 "Mo1S2"、或库的写法不同）再退回"含这些元素"的宽查。
-    exact_flt = "chemical_formula_reduced=" + json.dumps(formula.replace(" ", ""))
-    data: dict = {}
-    try:
-        data = _http_json(f"{base.rstrip('/')}/structures?"
-                          + urllib.parse.urlencode({"filter": exact_flt, "page_limit": str(limit)}),
-                          timeout)
-    except PrepError:
-        data = {}
-    if not (data.get("data") or []):
-        flt = "elements HAS ALL " + ", ".join(f'"{e}"' for e in els)
-        # 先多取一些再按化学式精筛：只取 limit 条时，精确命中可能排在很后面
-        fetch = min(max(limit * 5, 50), 100)
-        q = urllib.parse.urlencode({"filter": flt, "page_limit": str(fetch)})
-        data = _http_json(f"{base.rstrip('/')}/structures?{q}", timeout)
-    want = _norm_formula(formula)
-    exact: list[Candidate] = []
-    loose: list[Candidate] = []
-    for entry in (data.get("data") or []):
-        attrs = entry.get("attributes") or {}
-        species = attrs.get("species_at_sites") or []
-        guess = _hill_formula(species) if species else str(attrs.get("chemical_formula_reduced") or "")
-        cand = Candidate(
-            provider="mp" if "materialsproject" in base else "oqmd",
-            id=str(entry.get("id") or ""),
-            formula=guess or formula,
-            nsites=int(attrs.get("nsites") or 0),
-            url=f"{base.rstrip('/')}/structures/{entry.get('id')}",
-            extra={"space_group": (attrs.get("space_group_symbols") or "")},
-        )
-        (exact if _norm_formula(guess) == want else loose).append(cand)
-    return (exact or loose)[:limit]
+    key = (cfg.db.mp_api_key or "").strip()
+    if not key:
+        raise PrepError(_KEY_MISSING_MSG)  # 没有 key 就一步都不发请求
+    base = cfg.db.mp_api.rstrip("/")
+    timeout = timeout or cfg.db.timeout
+    last_desc = "未知错误"
+    legacy = False  # True = key 放查询参数（旧版兼容）
+    attempts = 0
+    while attempts < _MP_MAX_ATTEMPTS:
+        attempts += 1
+        q = dict(params)
+        headers = {}
+        if legacy:
+            q["API_KEY"] = key
+        else:
+            headers["X-API-KEY"] = key
+        url = f"{base}{path}?{urllib.parse.urlencode(q)}"
+        try:
+            return _http_json(url, timeout, headers=headers)
+        except HttpError as exc:
+            if exc.code == 401 and not legacy:
+                legacy = True   # 换鉴权方式重发，不消耗退避次数
+                attempts -= 1
+                continue
+            if exc.code == 401:
+                raise PrepError(_KEY_INVALID_MSG) from exc
+            if exc.code != 429 and exc.code < 500:
+                # 400/404 等：参数或 id 不对，重试也没用；消息只带 path 不带 URL
+                raise HttpError(exc.code, f"MP 接口返回 HTTP {exc.code}（请检查化学式或 id）") from exc
+            last_desc = f"HTTP {exc.code}"
+        except PrepError as exc:  # 连接中断 / 非 JSON（HttpError 之外）
+            last_desc = str(exc).split("：")[0]
+        if attempts < _MP_MAX_ATTEMPTS:
+            time.sleep(_MP_BACKOFF[min(attempts - 1, len(_MP_BACKOFF) - 1)]
+                       + random.uniform(0, 0.3))
+    raise PrepError(f"MP 接口暂时不可用（{last_desc}），请稍后再试；"
+                    "若持续失败请检查网络或代理")
 
 
-def _aflow_search(formula: str, limit: int, timeout: int) -> list[Candidate]:
-    """AFLOW：用 AFLUX 语法检索；结构下载给 aurl，网页上人工取（$files 目前返回空）。"""
-    els = elements_of(formula)
-    def _cond(e: str) -> str:
-        return f"species({e})"
-    aflux = ",".join(_cond(e) for e in els) + f",$paging({limit})"
-    url = "https://aflow.org/API/aflux/?aflux=" + urllib.parse.quote(aflux)
-    data = _http_json(url, timeout)
-    out: list[Candidate] = []
-    for row in data if isinstance(data, list) else []:
-        auid = str(row.get("auid") or "")
-        out.append(Candidate(
-            provider="aflow",
-            id=auid,
-            formula=str(row.get("compound") or formula),
-            nsites=0,
-            url=str(row.get("aurl") or ""),
-            extra={"pearson": row.get("Pearson_symbol_relax") or ""},
-        ))
-    return out
+def search_page(formula: str, limit: int = 20, offset: int = 0,
+                cfg: Config | None = None) -> SearchPage:
+    """按化学式检索 MP，返回一页结果 + 全库总数。
 
-
-def _twodmatpedia_search(formula: str, limit: int, timeout: int, cfg: Config) -> list[Candidate]:
-    """2Dmatpedia：整库 db.json.gz 下载一次，缓存到 cache\\，之后本地过滤。"""
-    cache = paths_mod.cache_dir(cfg) / "2dmatpedia_db.json"
-    if not cache.exists():
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        raw = _http_get(cfg.db.twodmatpedia_db, max(timeout, 120))
-        cache.write_bytes(gzip.decompress(raw))
-    try:
-        rows = json.loads(cache.read_text(encoding="utf-8", errors="replace"))
-    except json.JSONDecodeError as exc:
-        raise PrepError(f"2Dmatpedia 缓存文件坏了，删掉再试：{cache}") from exc
-    key = re.sub(r"[^A-Za-z0-9]", "", formula).lower()
-    out: list[Candidate] = []
-    for row in rows:
-        name = str(row.get("formula") or row.get("pretty_formula") or "")
-        if key and key not in re.sub(r"[^A-Za-z0-9]", "", name).lower():
-            continue
-        out.append(Candidate(
-            provider="2dmatpedia", id=str(row.get("material_id") or row.get("mp_id") or ""),
-            formula=name, nsites=0, url=str(row.get("source") or ""),
-            extra={"nlayers": row.get("nlayers"), "spacegroup": row.get("spacegroup")},
-        ))
-        if len(out) >= limit:
-            break
-    return out
-
-
-def search(provider: str, formula: str, limit: int = 20, cfg: Config | None = None) -> list[Candidate]:
-    """按 provider 分流检索。未知 provider 直接报错，列可用值。"""
+    【坑（旧实现的 bug 2 根因）】不要在拿到结果后再按本地化学式比较裁剪：
+    `formula=` 已由 MP 保证成分一致，本地二次精筛只会把结果砍到只剩几条。
+    `_sort_fields=material_id` 保证分页顺序稳定；若 MP 不认这个参数（400）
+    就去掉重试一次，此时极端情况可能出现跨页重复。
+    """
     cfg = cfg or load()
-    if provider == "mp":
-        return _optimade_search(cfg.db.mp_optimade, formula, limit, cfg.db.timeout)
-    if provider == "oqmd":
-        return _optimade_search(cfg.db.oqmd_optimade, formula, limit, cfg.db.timeout)
-    if provider == "aflow":
-        return _aflow_search(formula, limit, cfg.db.timeout)
-    if provider == "2dmatpedia":
-        return _twodmatpedia_search(formula, limit, cfg.db.timeout, cfg)
-    if provider == "c2db":
-        raise PrepError(
-            "C2DB 没有稳定的公开检索 API：请在 https://cmrdb.fysik.dtu.dk/c2db/ 导出 JSON/CIF，"
-            "再用「导入」把它变成 POSCAR"
-        )
-    raise PrepError(f"不认识的数据源 {provider!r}；可用：{', '.join(PROVIDERS)}")
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    counts = parse_formula(formula)
+    hill = _hill_formula(counts)
+    params = {
+        "formula": hill,
+        "_limit": limit,
+        "_skip": offset,
+        "_fields": "material_id,formula_pretty,nsites,symmetry,is_stable",
+        "_sort_fields": "material_id",
+    }
+    try:
+        data = _mp_get("/materials/summary/", params, cfg)
+    except HttpError as exc:
+        if exc.code == 400:  # 端点不认 _sort_fields：去掉排序参数重试
+            params.pop("_sort_fields", None)
+            data = _mp_get("/materials/summary/", params, cfg)
+        else:
+            raise
+    docs = data.get("data") or []
+    total = int((data.get("meta") or {}).get("total_doc") or 0)
+    if not docs and total == 0 and len(counts) >= 2:
+        # 化学式兜底：极少数记录的 reduced formula 与 Hill 序不一致，
+        # 改按"元素组合"（chemsys，字母序连字符）再查一次。
+        alt = dict(params)
+        alt.pop("formula")
+        alt["chemsys"] = "-".join(sorted(counts))
+        data = _mp_get("/materials/summary/", alt, cfg)
+        docs = data.get("data") or []
+        total = int((data.get("meta") or {}).get("total_doc") or 0)
+    items: list[Candidate] = []
+    for doc in docs:
+        mid = str(doc.get("material_id") or "")
+        sym = doc.get("symmetry") or {}
+        items.append(Candidate(
+            provider="mp",
+            id=mid,
+            formula=str(doc.get("formula_pretty") or hill),
+            nsites=int(doc.get("nsites") or 0),
+            url=f"{cfg.db.mp_api.rstrip('/')}/materials/summary/?material_ids={mid}",
+            extra={"space_group": str(sym.get("symbol") or ""),
+                   "is_stable": bool(doc.get("is_stable"))},
+        ))
+    return SearchPage(items=items, total=total, offset=offset, limit=limit)
+
+
+def search(formula: str, limit: int = 20, cfg: Config | None = None,
+           offset: int = 0) -> list[Candidate]:
+    """只取结果的兼容入口（网页/命令行要总数与翻页时用 search_page）。"""
+    return search_page(formula, limit=limit, offset=offset, cfg=cfg).items
+
+
+def _structure_from_mp_doc(doc: dict) -> Structure:
+    """把 MP summary 文档的 structure 字段转成我们的 Structure（分数坐标）。
+
+    MP 返回的是 pymatgen MSON：structure.lattice.matrix 是 3×3 晶格（行向量），
+    structure.sites[i].abc 是分数坐标、sites[i].species[0].element 是元素。
+    """
+    st_data = doc.get("structure") or {}
+    lat = st_data.get("lattice") or {}
+    matrix = lat.get("matrix")
+    sites = st_data.get("sites") or []
+    if not matrix or not sites:
+        raise PrepError("这条 MP 记录缺晶格/位点数据，无法生成 POSCAR")
+    species: list[str] = []
+    fracs: list[list[float]] = []
+    for site in sites:
+        sp = site.get("species") or []
+        if not sp:
+            raise PrepError("这条 MP 记录的位点缺元素信息，无法生成 POSCAR")
+        sym = str(sp[0].get("element") or sp[0].get("label") or "")
+        if not sym:
+            raise PrepError("这条 MP 记录的位点元素为空，无法生成 POSCAR")
+        abc = site.get("abc")
+        if not abc:
+            raise PrepError("这条 MP 记录的位点缺分数坐标，无法生成 POSCAR")
+        species.append(sym)
+        fracs.append([float(v) for v in abc])
+    # 按元素首次出现分组（VASP 要求同元素连续），保持"先出现的元素在前"
+    order: list[str] = []
+    for sym in species:
+        if sym not in order:
+            order.append(sym)
+    counts = [sum(1 for s in species if s == sym) for sym in order]
+    ordered = [f for target in order for f, s in zip(fracs, species) if s == target]
+    st = Structure(
+        comment="", scale_raw=1.0,
+        lattice_raw=[[float(x) for x in row] for row in matrix],
+        species=order, counts=counts, coords=[], coord_mode="direct",
+    )
+    st.set_frac(ordered)
+    return st
 
 
 def download(cand: Candidate, cfg: Config | None = None, subdir: str = "",
              force: bool = False, timeout: int | None = None) -> Path:
-    """下载一个候选结构到 materials\\[子文件夹]\\<provider>_<id>\\{POSCAR,SOURCE.json}。"""
+    """下载一个 MP 结构到 materials\\[子文件夹]\\mp_<id>\\{POSCAR,SOURCE.json}。
+
+    【格式】POSCAR 由 vasp_core.poscar.write_poscar_text 统一写出——数值固定
+    16 位小数，与 MP 官网下载件（pymatgen 生成）一致。
+    """
     cfg = cfg or load()
     timeout = timeout or cfg.db.timeout
+    if cand.provider != "mp":
+        raise PrepError(f"目前只支持 MP 下载（收到 {cand.provider!r}）")
     root = paths_mod.materials_dir(cfg)
     if subdir:
         root = root / paths_mod.safe_name(subdir, fallback="db")
@@ -348,41 +423,32 @@ def download(cand: Candidate, cfg: Config | None = None, subdir: str = "",
             return dest
         raise PrepError(f"目录已存在但没有 POSCAR：{dest}（加 force 覆盖）")
 
-    text = ""
-    if cand.provider in ("mp", "oqmd"):
-        url = cand.url
-        if not url:  # 命令行只给了 provider+id 时，按端点规则拼出来
-            base = cfg.db.mp_optimade if cand.provider == "mp" else cfg.db.oqmd_optimade
-            url = f"{base.rstrip('/')}/structures/{cand.id}"
-        entry = _http_json(url, timeout)
-        # OPTIMADE 单条结构返回 {"data": {...}}；有的端点直接返回裸对象
-        if isinstance(entry, dict) and "data" in entry:
-            entry = entry["data"]
-        if isinstance(entry, list):
-            if not entry:
-                raise PrepError(f"这个 id 查不到结构：{cand.id}")
-            entry = entry[0]
-        text = poscar_from_optimade(entry)
-    elif cand.provider == "2dmatpedia":
-        raise PrepError(
-            "2Dmatpedia 的整库缓存不含坐标；请在网页上按 material_id 下载 CIF 后导入"
-        )
-    elif cand.provider == "aflow":
-        raise PrepError(
-            f"AFLOW 的 POSCAR 直链当前不可用；请打开 {cand.url or '其 aurl'} 手动下载后，"
-            "用「导入」转成 POSCAR"
-        )
-    else:
-        raise PrepError(f"{cand.provider} 不支持直接下载，请用「导入」")
+    data = _mp_get(
+        "/materials/summary/",
+        {"material_ids": cand.id,
+         "_fields": "material_id,formula_pretty,nsites,structure,symmetry,is_stable"},
+        cfg, timeout,
+    )
+    docs = data.get("data") or []
+    if isinstance(docs, dict):  # 有的端点对单 id 直接给对象
+        docs = [docs]
+    if not docs:
+        raise PrepError(f"MP 里查不到这个 id：{cand.id}")
+    doc = docs[0]
+    pretty = str(doc.get("formula_pretty") or cand.formula or cand.id)
+    st = _structure_from_mp_doc(doc)
+    text = write_poscar_text(st, comment=f"{pretty} ({cand.id}) from Materials Project")
 
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "POSCAR").write_text(text, encoding="utf-8")
     (dest / "SOURCE.json").write_text(json.dumps({
-        "provider": cand.provider, "id": cand.id, "formula": cand.formula,
-        "url": cand.url, "query": cand.extra.get("query", ""),
+        "provider": "mp", "id": cand.id, "formula": pretty,
+        "url": f"{cfg.db.mp_api.rstrip('/')}/materials/summary/?material_ids={cand.id}",
+        "query": cand.extra.get("query", ""),
         "downloaded_at": datetime.now().isoformat(timespec="seconds"),
-        "license": "见数据库页面（MP: CC BY 4.0；OQMD: 开放；AFLOW: 开放）",
-        "note": "由 vasp_core.db 下载，坐标已转为 POSCAR 分数坐标",
+        "license": "Materials Project data — CC BY 4.0",
+        "note": "由 vasp_core.db 经 MP 官方 API 下载，分数坐标，数值 16 位小数",
+        "structure_source": "MP /materials/summary",
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     return dest
 
@@ -472,18 +538,17 @@ def import_folder(root: str | Path, provider: str = "import", subdir: str = "",
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m vasp_core db",
-                                description="从公开数据库检索/下载结构，或导入本地 CIF/POSCAR")
+                                description="从 Materials Project（官方 API）检索/下载结构，或导入本地 CIF/POSCAR")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    s = sub.add_parser("search", help="按化学式检索候选")
-    s.add_argument("--provider", required=True, choices=PROVIDERS)
+    s = sub.add_parser("search", help="按化学式检索候选（需要 MP API key）")
     s.add_argument("--formula", required=True)
     s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--offset", type=int, default=0, help="从第几条开始（翻页用）")
     s.add_argument("--json", action="store_true")
 
     d = sub.add_parser("download", help="下载一个候选到 materials\\")
-    d.add_argument("--provider", required=True, choices=("mp", "oqmd"))
-    d.add_argument("--id", required=True)
+    d.add_argument("--id", required=True, help="MP 的材料 id，如 mp-1434")
     d.add_argument("--formula", default="")
     d.add_argument("--subdir", default="", help="放到 materials\\<子文件夹>\\ 下")
     d.add_argument("--force", action="store_true")
@@ -498,23 +563,27 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, cfg: Config | None = None) -> int:
     args = build_parser().parse_args(argv)
-    cfg = load()
+    cfg = cfg or load()  # 测试传入现成 cfg，避免误用真实 materials/ 目录
     try:
         if args.cmd == "search":
-            items = [c.to_dict() for c in search(args.provider, args.formula, args.limit, cfg)]
+            page = search_page(args.formula, limit=args.limit, offset=args.offset, cfg=cfg)
+            items = [c.to_dict() for c in page.items]
             if args.json:
-                print(json.dumps({"ok": True, "items": items}, ensure_ascii=False, indent=2))
+                print(json.dumps({"ok": True, "items": items, "total": page.total,
+                                  "offset": page.offset, "limit": page.limit},
+                                 ensure_ascii=False, indent=2))
             else:
                 if not items:
-                    print("没有找到；换个化学式或数据源试试。")
+                    print("没有找到；换个化学式试试。")
                 for it in items:
                     print(f"{it['provider']:10s} {it['id']:24s} {it['formula']:12s} "
                           f"nsites={it['nsites']:4d} {it['url']}")
+                print(f"共 {page.total} 条（第 {page.offset + 1}–{page.offset + len(items)} 条）")
             return 0
         if args.cmd == "download":
-            cand = Candidate(provider=args.provider, id=args.id, formula=args.formula)
+            cand = Candidate(provider="mp", id=args.id, formula=args.formula)
             dest = download(cand, cfg, subdir=args.subdir, force=args.force)
             if args.json:
                 print(json.dumps({"ok": True, "path": str(dest)}, ensure_ascii=False))

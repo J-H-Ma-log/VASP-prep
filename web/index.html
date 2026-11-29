@@ -186,23 +186,31 @@
 
 <div id="page-db" hidden>
   <section class="card">
-    <h2>数据库 1. 按化学式检索</h2>
+    <h2>数据库 0. MP API key（<a href="https://materialsproject.org/api" target="_blank" rel="noreferrer">materialsproject.org/api</a> 免费申请）</h2>
     <div class="picker">
-      <select id="dbProvider">
-        <option value="mp">Materials Project（免 key）</option>
-        <option value="oqmd">OQMD（免 key）</option>
-        <option value="aflow">AFLOW（给链接）</option>
-        <option value="2dmatpedia">2Dmatpedia（整库缓存）</option>
-      </select>
-      <input id="dbFormula" type="text" placeholder="化学式，例如 MoS2、Bi2O3">
-      <button id="btnDbSearch" class="primary" type="button">检索</button>
+      <input id="dbKey" type="password" placeholder="粘贴 API key（保存到本机 vasp-prep.local.toml，不进仓库）">
+      <button id="btnDbKey" class="ok" type="button">保存 key</button>
     </div>
-    <div class="hint" id="dbHint">检索只读网络，不写文件。下载会放到 <code>materials\</code>，下载目录可直接当批量根目录。</div>
+    <div class="hint" id="dbKeyStatus">正在检查 key 配置…</div>
   </section>
 
   <section class="card">
-    <h2>数据库 2. 结果</h2>
+    <h2>数据库 1. 按化学式检索（Materials Project 官方 API）</h2>
+    <div class="picker">
+      <input id="dbFormula" type="text" placeholder="化学式，例如 MoS2、Bi2O3">
+      <button id="btnDbSearch" class="primary" type="button">检索</button>
+    </div>
+    <div class="hint" id="dbHint">检索只读网络，不写文件。写 LiFePO4 这类常规化学式即可，无需手动按 Hill 排序。下载会放到 <code>materials\</code>，下载目录可直接当批量根目录。</div>
+  </section>
+
+  <section class="card">
+    <h2>数据库 2. 结果（每页 20 条）</h2>
     <div id="dbResults"><span class="meta">还没有检索。</span></div>
+    <div class="picker" id="dbPager" hidden>
+      <button id="btnDbPrev" type="button">上一页</button>
+      <span id="dbPageInfo" class="meta"></span>
+      <button id="btnDbNext" type="button">下一页</button>
+    </div>
   </section>
 
   <section class="card">
@@ -622,28 +630,79 @@ async function showDir(path) {
 
 
 // ---- 数据库 ----
-// 【为什么下载按钮要带 provider/id】网页只知道“你点了哪一行”，
-// 重查一遍既慢又可能变；把 id 原样带回去，后端按 id 取那一条。
-async function dbSearch() {
-  const provider = $("dbProvider").value;
-  const formula = $("dbFormula").value.trim();
-  if (!formula) { showError("请先填化学式，例如 MoS2"); return; }
-  showError("");
-  const btn = $("btnDbSearch");
-  btn.disabled = true;
-  $("dbHint").textContent = "检索中…（OQMD 慢，可能要十几秒）";
+// v5：只支持 MP 官方 API（需要 key）；检索带分页，总数来自 MP 的 meta.total_doc。
+const dbState = { formula: "", limit: 20, offset: 0, total: 0 };
+
+async function dbRefreshKeyStatus() {
   try {
-    const d = await api("/api/db/search?provider=" + encodeURIComponent(provider) +
-                        "&formula=" + encodeURIComponent(formula) + "&limit=20");
-    renderDbResults(d.items);
-    $("dbHint").textContent = d.items.length ? `找到 ${d.items.length} 条。` :
-      "没有结果：换个化学式或换数据源；AFLOW/C2DB 走导入。";
+    const d = await api("/api/db/status");
+    if (d.configured) {
+      const from = d.source === "env" ? `环境变量 ${d.env_name}` : "vasp-prep.local.toml";
+      $("dbKeyStatus").textContent = `✅ MP API key 已配置（来源：${from}）。`;
+    } else {
+      $("dbKeyStatus").textContent =
+        "⚠️ 还没配置 MP API key：到 materialsproject.org/api 免费申请，粘贴到上面点「保存 key」，" +
+        "或设置环境变量 " + d.env_name + "。";
+    }
   } catch (e) {
-    $("dbHint").textContent = "检索失败。";
-    showError("检索失败：\n" + e.message);
+    $("dbKeyStatus").textContent = "读取 key 状态失败：" + e.message;
+  }
+}
+
+async function dbSaveKey() {
+  const key = $("dbKey").value.trim();
+  if (!key) { showError("请先粘贴 API key"); return; }
+  showError("");
+  const btn = $("btnDbKey");
+  btn.disabled = true;
+  try {
+    await api("/api/db/key", {method: "POST", body: JSON.stringify({key})});
+    $("dbKey").value = "";
+    $("dbKeyStatus").textContent = "✅ MP API key 已保存到 vasp-prep.local.toml（本机私有文件，不进 git）。";
+  } catch (e) {
+    showError("保存 key 失败：\n" + e.message);
   } finally {
     btn.disabled = false;
   }
+}
+
+function dbSearchAt(offset) {
+  const formula = $("dbFormula").value.trim();
+  if (!formula) { showError("请先填化学式，例如 MoS2"); return; }
+  showError("");
+  dbState.formula = formula;
+  dbState.offset = Math.max(0, offset);
+  const btn = $("btnDbSearch");
+  btn.disabled = true;
+  $("dbHint").textContent = "检索中…";
+  api("/api/db/search?provider=mp&formula=" + encodeURIComponent(dbState.formula) +
+      "&limit=" + dbState.limit + "&offset=" + dbState.offset)
+    .then((d) => {
+      dbState.total = d.total || 0;
+      renderDbResults(d.items);
+      updateDbPager(d.items.length, d.key_configured);
+      if (!d.items.length) {
+        $("dbHint").textContent = "没有结果：检查化学式写法（例如 MoS2 而不是 二硫化钼）。";
+      } else {
+        $("dbHint").textContent = "";
+      }
+    })
+    .catch((e) => {
+      $("dbHint").textContent = "检索失败。";
+      showError("检索失败：\n" + e.message);
+    })
+    .finally(() => { btn.disabled = false; });
+}
+
+function updateDbPager(shown, keyConfigured) {
+  const pager = $("dbPager");
+  if (!dbState.total) { pager.hidden = true; return; }
+  pager.hidden = false;
+  const from = dbState.offset + 1;
+  const to = dbState.offset + shown;
+  $("dbPageInfo").textContent = `第 ${from}–${to} 条 / 共 ${dbState.total} 条`;
+  $("btnDbPrev").disabled = dbState.offset <= 0;
+  $("btnDbNext").disabled = to >= dbState.total;
 }
 
 function renderDbResults(items) {
@@ -651,16 +710,13 @@ function renderDbResults(items) {
     $("dbResults").innerHTML = '<span class="meta">没有结果。</span>';
     return;
   }
-  const rows = items.map((it) => {
-    const canDownload = it.provider === "mp" || it.provider === "oqmd";
-    const action = canDownload
-      ? `<button type="button" data-dl="1" data-provider="${it.provider}" data-id="${it.id}" data-formula="${it.formula}">下载</button>`
-      : `<a href="${it.url || "#"}" target="_blank" rel="noreferrer">打开页面</a>`;
-    return `<tr><td>${it.provider}</td><td>${it.id}</td><td>${it.formula}</td>` +
-           `<td>${it.nsites || ""}</td><td>${action}</td></tr>`;
-  }).join("");
+  const rows = items.map((it) =>
+    `<tr><td>${it.id}</td><td>${it.formula}</td><td>${it.nsites || ""}</td>` +
+    `<td><button type="button" data-dl="1" data-provider="mp" data-id="${it.id}" ` +
+    `data-formula="${it.formula}">下载</button></td></tr>`
+  ).join("");
   $("dbResults").innerHTML =
-    `<table class="batch"><thead><tr><th>库</th><th>ID</th><th>化学式</th>` +
+    `<table class="batch"><thead><tr><th>ID</th><th>化学式</th>` +
     `<th>原子数</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`;
   $("dbResults").querySelectorAll("button[data-dl]").forEach((b) => {
     b.onclick = () => dbDownload(b);
@@ -698,7 +754,10 @@ async function dbImport() {
   }
 }
 
-$("btnDbSearch").onclick = dbSearch;
+$("btnDbSearch").onclick = () => dbSearchAt(0);
+$("btnDbPrev").onclick = () => dbSearchAt(dbState.offset - dbState.limit);
+$("btnDbNext").onclick = () => dbSearchAt(dbState.offset + dbState.limit);
+$("btnDbKey").onclick = dbSaveKey;
 $("btnDbImport").onclick = dbImport;
 $("btnPickImport").onclick = async () => {
   try {
@@ -709,6 +768,7 @@ $("btnPickImport").onclick = async () => {
 };
 
 refreshStatus();
+dbRefreshKeyStatus();
 </script>
 </body>
 </html>

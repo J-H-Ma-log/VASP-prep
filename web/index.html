@@ -10,6 +10,11 @@
     --dim: #8a93a5; --accent: #4da3ff; --ok: #45c97a; --warn: #e6b450; --err: #ff6b6b;
   }
   * { box-sizing: border-box; }
+  /* hidden 属性必须永远生效：页签切换、临时面板都靠它隐藏。
+     下面 #page-* 等规则设了 display:grid，作者样式会压过浏览器
+     默认的 [hidden]{display:none}（v4.2.1 首版把四个页全显示出来的原因），
+     这里用 !important 兜底。 */
+  [hidden] { display: none !important; }
   body { margin: 0; background: var(--bg); color: var(--text);
          font: 14px/1.55 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
   header { padding: 14px 20px; border-bottom: 1px solid var(--line);
@@ -18,8 +23,18 @@
   .badge { font-size: 12px; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--line); color: var(--dim); }
   .badge.on { color: var(--ok); border-color: #23553a; }
   .badge.off { color: var(--warn); border-color: #5a4a1f; }
-  main { display: grid; grid-template-columns: 400px 1fr; gap: 14px; padding: 14px; align-items: start; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  /* 页面自适应（v4.2.1）：main 不再自己当两列网格——
+     旧写法把 4 个页签容器当网格子项，可见页永远卡在 400px 第一列，
+     右侧 1fr 整列空白，窗口拉大内容也不跟着长。
+     现在：每个页签容器自己排两列，宽度随窗口伸缩。 */
+  main { display: block; padding: 14px; }
+  #page-single, #page-layer { display: grid; grid-template-columns: 400px minmax(0, 1fr);
+      gap: 14px; align-items: start; }
+  #page-batch, #page-db { display: grid; grid-template-columns: minmax(0, 1fr);
+      gap: 14px; align-items: start; }
+  @media (max-width: 900px) {
+    #page-single, #page-batch, #page-db, #page-layer { grid-template-columns: 1fr; }
+  }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
   .card h2 { font-size: 13px; margin: 0 0 10px; color: var(--dim); font-weight: 600; letter-spacing: .03em; }
   label { display: block; font-size: 12px; color: var(--dim); margin: 10px 0 4px; }
@@ -27,7 +42,9 @@
       border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; font: inherit; }
   textarea { min-height: 96px; resize: vertical; }
   input:focus, textarea:focus { outline: none; border-color: var(--accent); }
-  .row { display: flex; gap: 8px; margin-top: 12px; }
+  .row { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  /* .row 里成组的输入（堆叠轴/方式/位移）均分宽度，窄窗口自动换行 */
+  .row > div { flex: 1 1 140px; min-width: 140px; }
   /* 输入框 + 「选择…」按钮并排；输入框占满剩余宽度 */
   .picker { display: flex; gap: 8px; align-items: center; }
   .picker input { flex: 1; }
@@ -38,7 +55,7 @@
   button.primary { background: #1b4f86; border-color: #2a6fb8; }
   button.ok { background: #1d5a3a; border-color: #2c7f54; }
   button:disabled { opacity: .45; cursor: not-allowed; }
-  .hint { font-size: 12px; color: var(--dim); margin-top: 6px; }
+  .hint { font-size: 12px; color: var(--dim); margin-top: 6px; overflow-wrap: anywhere; }
   .timeline { max-height: 260px; overflow: auto; font: 12.5px/1.6 Consolas, monospace; }
   .timeline div { padding: 1px 0; white-space: pre-wrap; }
   .lv-step { color: var(--accent); } .lv-ok { color: var(--ok); }
@@ -57,7 +74,7 @@
   .kv { display: grid; grid-template-columns: 96px 1fr; gap: 4px 10px; font-size: 12.5px; }
   .kv b { color: var(--dim); font-weight: 500; }
   /* 页签与人看的目录按钮 */
-  nav.pageTabs { display: flex; gap: 6px; margin: 0 14px 10px; }
+  nav.pageTabs { display: flex; gap: 6px; margin: 0 14px 10px; flex-wrap: wrap; }
   nav.pageTabs button { background: #1b1f27; color: var(--dim); border: 1px solid var(--line);
                         padding: 6px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; }
   nav.pageTabs button.active { color: #fff; background: #2b3a55; border-color: #3d5f8f; }
@@ -70,6 +87,8 @@
   table.batch th { color: var(--dim); font-weight: 500; }
   tr.st-ok td { color: #cfe8cf; } tr.st-error td { color: #ffb3b3; }
   tr.st-skip td { color: var(--dim); }
+  /* 窄窗口下宽表格横向滚动，不把页面撑破 */
+  #bTable, #layerTable, #dbResults { overflow-x: auto; }
 </style>
 </head>
 <body>

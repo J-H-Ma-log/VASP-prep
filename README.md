@@ -7,6 +7,7 @@
 > `POSCAR / INCAR / KPOINTS / INCAR.diff / change_report.md / recipe.json` → 你看 diff → 写盘 → 自己上传超算。
 >
 > 早期版本里的 POTCAR 拼接、ML 预弛豫、收敛核验、`cluster.py` 上传等能力**已移出主链路**
+> > **许可** [MIT](LICENSE)　|　**引用** 用本工具产出的成果请注明来源（见 [§16](#16-许可引用与作者)）　|　**作者** Junhao-Ma
 > （代码仍保留，见 §9 与 §11，按需使用）。
 
 ---
@@ -539,4 +540,26 @@ key 只用于请求头，不会写进 `SOURCE.json`。
 
 细节与许可说明：`docs\数据库下载.md`。
 
+---
 
+## 16. 许可、引用与作者
+
+**许可**：[MIT](LICENSE)。可自由使用、修改、分发、商用，**唯一要求**是保留版权声明。
+
+**引用**：MIT 不强制引用，但如果本工具帮你产出了论文、报告或学位论文，请在
+方法、数据可用性或致谢部分写明一句：
+
+> 结构文件与输入文件由 vasp-prep 生成（https://github.com/J-H-Ma-log/vasp-prep）。
+
+
+**作者 / 首次公开**：Junhao Ma，2026-11-25 起公开于 GitHub。
+
+```bibtex
+@software{ma_vasp_prep_2026,
+  author  = {Ma, Junhao},
+  title   = {vasp-prep: 自然语言驱动的 VASP 前处理工具},
+  year    = {2026},
+  version = {4.1.1},
+  url     = {https://github.com/J-H-Ma-log/vasp-prep},
+  note    = {MIT License}
+}

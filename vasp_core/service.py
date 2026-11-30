@@ -41,6 +41,7 @@ from . import llm as llm_mod
 from . import nl as nl_mod
 from .config import Config, ROOT
 from .errors import PrepError
+from .layers import detect_layers
 from .prep import build_parser, run as prep_run
 from .poscar import read_poscar
 from .incar import parse_incar
@@ -380,16 +381,51 @@ def stage_recipe(recipe: dict, src: Path, stage: Path,
     return summary2, diffs, files
 
 
+def _default_output(output: str, src: Path, cfg: Config, logs: list[dict]) -> str:
+    """输出目录留空 → 写到程序自己的 runs 下，这个位置一定有写权限。
+
+    【为什么留空是最稳的默认】用户桌面/文档常被 Windows 拦（WinError 5），
+        程序目录 runs/ 在受限环境也能写。
+    """
+    if output.strip():
+        return output
+    out = str((ROOT / cfg.paths.default_output / f"{src.name or 'run'}_out").resolve())
+    _log(logs, "info", f"输出目录留空，默认写到：{out}")
+    return out
+
+
+def _stage_job(src: Path, output: str, recipe: dict, request: str,
+               logs: list[dict]) -> Job:
+    """把一份现成的配方送进临时舞台试算，登记成 Job（此时还没写最终输出目录）。
+
+    【为什么抽出来】中文理解（preview）和结构化 ops（preview_ops/preview_layer）
+        两条入口的"试算→diff→登记"完全一样；不抽的话，每加一种结构化入口
+        就要再抄一遍舞台清理和 _JOBS 登记，迟早有一处忘记清理脏目录。
+    """
+    job_id = uuid.uuid4().hex[:10]
+    stage = STAGE_ROOT / job_id
+    try:
+        summary2, diffs, files = stage_recipe(recipe, src, stage, logs)
+    except PrepError as exc:
+        _log(logs, "err", str(exc))
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+    job = Job(id=job_id, source=src, output=Path(output).expanduser().resolve(),
+              request=request, recipe=recipe, recipe_path=stage / "recipe.json", stage=stage,
+              summary=summary2, diffs=diffs, files=files, logs=logs)
+    with _LOCK:
+        _JOBS[job_id] = job
+        _cleanup_old_jobs()
+    return job
+
+
 def preview(source: str, output: str, text: str, cfg: Config | None = None) -> Job:
     """读文件 → 理解 → 试算 → diff，返回 Job（此时还没写最终输出目录）。"""
     cfg = cfg or config_mod.load()
     logs: list[dict] = []
     src = Path(source).expanduser().resolve()
-    if not output.strip():
-        # 输出目录留空 → 写到程序自己的 runs 下，这个位置一定有写权限；
-        # 用户桌面/文档常被 Windows 拦（WinError 5），留空是最稳的默认。
-        output = str((ROOT / cfg.paths.default_output / f"{src.name or 'run'}_out").resolve())
-        _log(logs, "info", f"输出目录留空，默认写到：{output}")
+    output = _default_output(output, src, cfg, logs)
 
     _log(logs, "step", f"读取源目录：{src}")
     summary = summarize_source(src)
@@ -403,23 +439,75 @@ def preview(source: str, output: str, text: str, cfg: Config | None = None) -> J
         raise PrepError("需求是空的：请写一句要改什么，例如“扩成 2x2x1，第 3 个原子换成 Co”")
 
     recipe = compose_recipe(text, summary, src, cfg, logs)
+    return _stage_job(src, output, recipe, text, logs)
 
-    job_id = uuid.uuid4().hex[:10]
-    stage = STAGE_ROOT / job_id
-    try:
-        summary2, diffs, files = stage_recipe(recipe, src, stage, logs)
-    except PrepError as exc:
-        _log(logs, "err", str(exc))
-        shutil.rmtree(stage, ignore_errors=True)
-        raise
 
-    job = Job(id=job_id, source=src, output=Path(output).expanduser().resolve(),
-              request=text, recipe=recipe, recipe_path=stage / "recipe.json", stage=stage,
-              summary=summary2, diffs=diffs, files=files, logs=logs)
-    with _LOCK:
-        _JOBS[job_id] = job
-        _cleanup_old_jobs()
-    return job
+def preview_ops(source: str, output: str, ops: list[dict], cfg: Config | None = None,
+                *, request: str = "结构化操作", name: str = "structured_ops") -> Job:
+    """结构化 ops 入口：跳过自然语言理解，直接把 ops 清单送进预览管线。
+
+    【为什么要有这条路】层间平移这类操作是"选层→给位移"的精确交互，
+        让模型转译中文反而容易抄错层号；网页结构化面板直接构造 ops，
+        中文/模型链路里不会出现的参数（比如 tol=1.3）也能原样执行。
+    【calc 为什么是 none】纯结构编辑不套 INCAR 预设：INCAR 原样复制
+        （prep 里 base_text + 无变更 + 无覆盖 → 直接用底稿），diff 里就不会
+        出现一整片无意义的 INCAR 变化。
+    """
+    cfg = cfg or config_mod.load()
+    logs: list[dict] = []
+    src = Path(source).expanduser().resolve()
+    output = _default_output(output, src, cfg, logs)
+
+    _log(logs, "step", f"读取源目录：{src}")
+    summary = summarize_source(src)
+    _log(logs, "ok", f"POSCAR：{''.join(summary['species'])}，{summary['natoms']} 个原子")
+
+    if not isinstance(ops, list) or not ops:
+        raise PrepError("ops 是空的：结构化模式至少要一个操作")
+
+    recipe = {
+        "version": 2,
+        "name": name,
+        "calc": "none",
+        "base_dir": str(src),
+        "structure": {"file": "POSCAR", "ops": ops},
+        "incar": {"overrides": {}},
+    }
+    _log(logs, "info", f"结构化模式：{len(ops)} 个操作，不经自然语言理解")
+    return _stage_job(src, output, recipe, request, logs)
+
+
+def preview_layer(source: str, output: str, *, layers, shift,
+                  mode: str = "direct", axis=2, method: str = "auto", tol=None,
+                  cfg: Config | None = None, name: str = "layer_shift") -> Job:
+    """层间平移的便捷入口：把面板参数包成 shift_layer 算子再走 preview_ops。"""
+    op: dict = {"op": "shift_layer", "layers": layers, "shift": list(shift),
+                "mode": mode, "axis": axis, "method": method}
+    if tol is not None:
+        op["tol"] = tol
+    request = (f"层间平移：层 {layers}，位移 {list(shift)}（{mode}），"
+               f"轴 {axis}，方式 {method}" + (f"，tol {tol}" if tol is not None else ""))
+    return preview_ops(source, output, [op], cfg=cfg, request=request, name=name)
+
+
+def detect_source_layers(source: str | Path, axis=2, method: str = "auto", tol=None) -> dict:
+    """读源目录的 POSCAR 做层识别，返回 LayerTable.to_dict() + 源信息（只读）。
+
+    【为什么给网页单独一个函数】面板要先让用户"看见层"再选层；
+        只读不建 Job，识别错了立刻 400，不会在 .tmp_service 里留垃圾。
+    """
+    src = Path(source).expanduser().resolve()
+    if not src.is_dir():
+        raise PrepError(f"源目录不存在：{src}")
+    poscar = src / "POSCAR"
+    if not poscar.exists():
+        raise PrepError(f"源目录里没有 POSCAR：{src}")
+    st = read_poscar(poscar)
+    table = detect_layers(st, axis=axis, method=method, tol=tol)
+    out = table.to_dict()
+    out["source"] = str(src)
+    out["natoms"] = st.natoms
+    return out
 
 
 def _cleanup_old_jobs(max_jobs: int = 10) -> None:

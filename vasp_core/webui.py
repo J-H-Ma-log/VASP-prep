@@ -8,11 +8,14 @@
     127.0.0.1 是"只有本机能访问"的地址。就算你开着防火墙，别人也连不进来；
     反过来，如果绑 0.0.0.0，同办公室的人都能改你的 VASP 输入——没有登录功能，很危险。
 
-【接口只有五个】
+【接口】（完整路由见 do_GET / do_POST；这里列主要的）
     GET  /                 返回网页（web/index.html）
     GET  /api/status       返回配置摘要 + 模型是否在线
     GET  /api/browse       弹系统原生"选择文件夹"对话框（kind=source|output）
+    GET  /api/layers       层识别（只读）：?source=&axis=&method=&tol= → 层表
     POST /api/preview      {source, output, text} → 读文件/理解/试算/diff
+    POST /api/layer/preview {source, layers, shift, mode, axis, method, tol}
+                           → 层间平移（结构化面板，不经自然语言理解）
     POST /api/write        {job_id, confirm:true} → 真正写入输出目录
     错误统一返回 {"ok": false, "error": "..."}，网页上直接显示。
 
@@ -207,7 +210,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/4.1.1"
+    server_version = "vasp-prep/4.2.0"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -352,6 +355,22 @@ class Handler(BaseHTTPRequestHandler):
                 out["ok"] = True
                 out["key_configured"] = bool(CFG.db.mp_api_key)
                 return self._json(200, out)
+            if path == "/api/layers":
+                # 层识别（只读）：网页"层间平移"页签先调这里让用户看见层，
+                # 再决定选哪几层；不建 Job、不写任何文件。
+                qs = parse_qs(urlparse(self.path).query)
+                source = (qs.get("source") or [""])[0].strip()
+                if not source:
+                    raise PrepError("请先填源目录（含 POSCAR 的文件夹）")
+                axis_raw = (qs.get("axis") or ["c"])[0]
+                method = (qs.get("method") or ["auto"])[0]
+                tol_raw = (qs.get("tol") or [""])[0].strip()
+                with _PREP_LOCK:
+                    table = service.detect_source_layers(
+                        source, axis=axis_raw, method=method,
+                        tol=(float(tol_raw) if tol_raw else None))
+                table["ok"] = True
+                return self._json(200, table)
             return self._json(404, {"ok": False, "error": "没有这个路径"})
         except PrepError as exc:
             # 用户输入/路径问题：400，并保持 JSON 形状；别让它变成 500 吓人一跳
@@ -372,6 +391,29 @@ class Handler(BaseHTTPRequestHandler):
                 output = _run_output_path(source, name)
                 with _PREP_LOCK:
                     job = service.preview(source, output, text, CFG)
+                return self._json(200, {"ok": True, "job": job.to_dict()})
+            if path == "/api/layer/preview":
+                # 结构化"层间平移"入口：参数由网页面板构造，不经自然语言理解。
+                # layers 直接放行 int/list/str（"top"/"bottom"），校验在算子里做——
+                # 这样 400 的错误消息能带上"第几层"这种用户能看懂的细节。
+                source = str(data.get("source") or "").strip()
+                name = str(data.get("name") or "").strip()
+                layers = data.get("layers")
+                shift = data.get("shift")
+                if not source:
+                    raise PrepError("请先选源目录")
+                if layers is None or shift is None:
+                    raise PrepError("请选择要平移的层并填写位移")
+                with _PREP_LOCK:
+                    job = service.preview_layer(
+                        source, _run_output_path(source, name),
+                        layers=layers, shift=shift,
+                        mode=str(data.get("mode") or "direct"),
+                        axis=data.get("axis", 2),
+                        method=str(data.get("method") or "auto"),
+                        tol=data.get("tol"),
+                        cfg=CFG, name=name or "layer_shift",
+                    )
                 return self._json(200, {"ok": True, "job": job.to_dict()})
             if path == "/api/batch/preview":
                 root = str(data.get("root") or "").strip()

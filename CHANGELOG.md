@@ -1,8 +1,51 @@
-﻿# 版本历史（v1 → v4.1.1）
+# 版本历史（v1 → v4.2.0）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v4.2.0 — 层间平移（滑移铁电堆叠构型）（2026-11-30）
+
+**新增**
+
+- 新算子 `shift_layer`（`vasp_core/layers.py`，纯标准库，无第三方依赖）：
+  - 分层识别 `detect_layers`：沿堆叠轴投影分数坐标，在最大环向间隙处剪开保证
+    线性有序（跨晶界 z≈0/1 的原子自动归同层）；0.35 Å 聚类成**原子面**后合并成
+    **材料层**——`method=auto` 用共价半径判据（相邻面任意原子对最小镜像距离
+    < 1.2×共价半径和，如 Mo–S 1.55 Å 归同层、层间 S–S 3.09 Å 不合并），
+    `method=plane` 用间隙阈值 `tol`（0.2–10 Å，默认 2.0）；
+  - 选层：层号（1 基）、层号列表、`"top"`/`"bottom"`；全选报错（提示改用 translate）；
+  - 平移：只动选中层，`mode=direct`（分数，支持 `"1/3"` 这类字符串）或
+    `mode=cart`（Å，面内两方向，垂直分量自动清零）；越界自动折回（wrap）；
+  - 平移后对移动×未动原子做最小镜像距离检查（沿轴差 > 6 Å 的对预筛跳过），
+    < 0.8 Å 追加警告；Selective dynamics 的 flags 跟随原子，速度保留。
+- 网页第 4 页签「层间平移」：识别层（成分/原子数/高度/厚度/间隙表）→ 勾层
+  （默认最上层，顶层/底层快捷键）→ 填位移（分数快捷键 0/⅓/½/⅔）→ 预览/写入；
+  任何参数改动自动作废旧预览，防止"预览 A、改参数、直接写入"。
+- 服务层结构化入口：`service.preview_ops` / `service.preview_layer` /
+  `service.detect_source_layers`；网页接口 `GET /api/layers`、
+  `POST /api/layer/preview`（写入复用 `/api/write`，预览-写入两步不变）。
+- CLI：`python -m vasp_core.layers POSCAR [--axis c] [--method auto|plane]
+  [--tol X] [--json]`，只读分层预览。
+- MCP/LLM 工具链：`shift_layer` 进入配方白名单（OP_SPECS），模型提示词同步
+  （`llm.py` SYSTEM_PROMPT 增补 shift_layer 说明与"层号不明宁可 needs_human"规则）。
+
+**修复**
+
+- `translate` 的 `mode` 三处不一致（实现只认 direct/cart、README 写 frac/cart、
+  模型提示词示例写 cartesian）：统一为别名归一 `normalize_mode`
+  （direct/d/frac/fractional/fraction→direct；cart/cartesian/angstrom/ang/c→cart），
+  文档同步。
+
+**验证**
+
+- `python -m unittest discover -s tests` → 本次新增 test_layers.py 等用例全过；
+  既有环境性失败（test_db 需 MP key 的 3 项、test_tools 沙箱拒写仓库外目录的
+  31 项）与本次无关。
+- 真实双层 MoS₂（`batches\batch_20261113-0849_edit\MoS2\POSCAR`，6 原子）验收：
+  auto 识别 2 层（每层 MoS2，3 原子）、plane tol=1.0 拆 6 面 / tol=2.0 合 2 层；
+  整体平移 +0.5 使一层跨晶界后仍识别 2 层（周期回绕不拆层）；
+  顶层 [0.5, 0] 分数平移后仅顶层坐标变化、层间距与晶格不变。
 
 ## v4.1.1 — 启动脚本不再依赖 PATH（2026-11-29）
 

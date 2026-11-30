@@ -87,6 +87,7 @@
   <button class="active" data-page="single">单文件</button>
   <button data-page="batch">批量</button>
   <button data-page="db">数据库</button>
+  <button data-page="layer">层间平移</button>
 </nav>
 <div class="openbar">
   <button data-open="runs">查看 runs</button>
@@ -224,6 +225,115 @@
     <div class="hint" id="dbImportHint"></div>
   </section>
 </div>
+
+<div id="page-layer" hidden>
+  <section class="card">
+    <h2>层间平移 1. 选目录，识别层</h2>
+
+    <label>源目录（含 POSCAR 的文件夹，双层/多层结构）</label>
+    <div class="picker">
+      <input id="layerSource" type="text" placeholder="点右边「选择…」用资源管理器挑">
+      <button id="btnPickLayerSource" type="button">选择…</button>
+    </div>
+    <div class="hint">层间平移是滑移铁电/堆叠构型的核心操作：只把选中的层沿面内方向平移，其余层不动；晶格和层间距都不变。</div>
+
+    <label>输出名称（结果写到 runs\ 下这个文件夹）</label>
+    <div class="picker">
+      <input id="layerOutName" type="text" placeholder="留空 = 源目录名_out，例如 mos2_slide_half">
+    </div>
+    <div class="hint">结果固定写到 <code>vasp-prep\runs\&lt;名称&gt;\</code>；同名自动加 <code>_2</code>，不覆盖旧结果。</div>
+
+    <div class="row" style="align-items:flex-end">
+      <div>
+        <label>堆叠轴</label>
+        <select id="layerAxis">
+          <option value="c" selected>c（默认：层沿 c 堆叠）</option>
+          <option value="a">a</option>
+          <option value="b">b</option>
+        </select>
+      </div>
+      <div>
+        <label>分层方式</label>
+        <select id="layerMethod">
+          <option value="auto" selected>自动（按化学键合并原子面）</option>
+          <option value="plane">间隙（按 tol 合并原子面）</option>
+        </select>
+      </div>
+      <div id="layerTolBox" hidden>
+        <label>面间隙容差 tol（Å，0.2–10）</label>
+        <input id="layerTol" type="text" placeholder="默认 2.0">
+      </div>
+      <div>
+        <label>&nbsp;</label>
+        <button id="btnDetectLayers" type="button">识别层</button>
+      </div>
+    </div>
+    <div class="hint" id="layerDetectLine">还没识别层。识别只读 POSCAR，不改任何东西。</div>
+
+    <div id="layerTable"><span class="meta">识别后在这里逐层列出（成分/原子数/高度/厚度）。</span></div>
+
+    <div class="row">
+      <button id="btnLayerTop" type="button">只选最上层</button>
+      <button id="btnLayerBottom" type="button">只选最下层</button>
+      <button id="btnLayerNone" type="button">清空</button>
+    </div>
+    <div class="hint">层号按堆叠方向从下往上排：1 = 最底层，最大号 = 最上层。不能把所有层全选——那就是整体平移，请用「单文件」页签的 translate。</div>
+
+    <label>平移位移（面内两个方向；分数 = 占晶格长度的几分之几）</label>
+    <div class="row">
+      <div>
+        <label>Δa</label>
+        <input id="shiftA" type="text" placeholder="例如 0.5 或 1/3">
+      </div>
+      <div>
+        <label>Δb</label>
+        <input id="shiftB" type="text" placeholder="例如 0 或 -1/3">
+      </div>
+      <div>
+        <label>单位</label>
+        <select id="shiftMode">
+          <option value="direct" selected>分数</option>
+          <option value="cart">埃（Å）</option>
+        </select>
+      </div>
+    </div>
+    <div class="hint">滑移铁电的高对称堆叠位常是 1/3、1/2、2/3，直接写分数最精确；选「埃」则按笛卡尔长度平移。</div>
+    <div class="row" id="fracQuick">
+      <button type="button" data-set="shiftA" data-v="0">Δa=0</button>
+      <button type="button" data-set="shiftA" data-v="1/3">Δa=1/3</button>
+      <button type="button" data-set="shiftA" data-v="1/2">Δa=1/2</button>
+      <button type="button" data-set="shiftA" data-v="2/3">Δa=2/3</button>
+      <button type="button" data-set="shiftB" data-v="0">Δb=0</button>
+      <button type="button" data-set="shiftB" data-v="1/3">Δb=1/3</button>
+      <button type="button" data-set="shiftB" data-v="1/2">Δb=1/2</button>
+      <button type="button" data-set="shiftB" data-v="2/3">Δb=2/3</button>
+    </div>
+
+    <div class="row">
+      <button id="btnLayerPreview" class="primary">预览（不写文件）</button>
+      <button id="btnLayerWrite" class="ok" disabled>写入输出目录</button>
+    </div>
+    <div class="hint" id="layerStatusLine">先「识别层」→ 勾选要动的层 → 填位移 → 「预览」，看懂 diff 再「写入」。</div>
+  </section>
+
+  <section style="display:grid; gap:14px;">
+    <div class="card">
+      <h2>层间平移 2. 过程（程序在做什么）</h2>
+      <div id="layerTimeline" class="timeline"><div class="meta">等待预览…</div></div>
+    </div>
+
+    <div class="card">
+      <h2>层间平移 3. 预览结果</h2>
+      <div id="layerSummary" class="kv"><span class="meta">还没有预览结果。</span></div>
+    </div>
+
+    <div class="card">
+      <h2>层间平移 4. 最终 diff（源文件 → 新文件）</h2>
+      <div id="layerTabs" class="tabs"></div>
+      <pre id="layerDiff" class="diff meta">（预览后在这里显示 diff）</pre>
+    </div>
+  </section>
+</div><!-- /page-layer -->
 </main>
 
 <script>
@@ -278,8 +388,8 @@ async function refreshStatus() {
   }
 }
 
-function renderLogs(logs) {
-  const box = $("timeline");
+function renderLogs(logs, boxId = "timeline") {
+  const box = $(boxId);
   box.innerHTML = "";
   (logs || []).forEach(l => {
     const div = document.createElement("div");
@@ -290,7 +400,7 @@ function renderLogs(logs) {
   box.scrollTop = box.scrollHeight;
 }
 
-function renderSummary(job) {
+function renderSummary(job, sumId = "summary") {
   const s = job.summary || {};
   const st = s.structure || {};
   const natoms = st.natoms || ["?", "?"];
@@ -306,20 +416,20 @@ function renderSummary(job) {
   if (changes.length) {
     html += `<b>INCAR</b><span>${changes.length} 个键有变化</span>`;
   }
-  $("summary").innerHTML = html;
+  $(sumId).innerHTML = html;
 
   // INCAR 变更表
   if (changes.length) {
     let t = "<table><tr><th>键</th><th>旧值</th><th>新值</th></tr>";
     changes.forEach(c => { t += `<tr><td>${c.key}</td><td>${c.old}</td><td>${c.new}</td></tr>`; });
     t += "</table>";
-    $("summary").innerHTML += t;
+    $(sumId).innerHTML += t;
   }
 }
 
-function renderDiffs(job) {
+function renderDiffs(job, tabsId = "tabs", preId = "diff") {
   const diffs = job.diffs || {};
-  const tabs = $("tabs"), pre = $("diff");
+  const tabs = $(tabsId), pre = $(preId);
   tabs.innerHTML = "";
   const names = Object.keys(diffs);
   if (!names.length) {
@@ -403,29 +513,29 @@ $("btnWrite").onclick = async () => {
 
 // ---- 用系统资源管理器选文件夹 ----
 // 浏览器拿不到文件夹绝对路径（安全限制），所以点按钮 → 后端弹原生对话框 → 返回路径。
-// 选输出目录时，返回的是"父文件夹"，这里自动拼一个子目录名，避免"写入到已存在目录"被拒绝。
-async function pickDir(kind) {
-  const btn = $("btnPickSource");
-  const input = $("source");
+// 单文件页选源目录；层间平移页复用同一函数，只是填到自己的输入框、写自己的状态行。
+async function pickDir(kind, inputId = "source", btnId = "btnPickSource", statusId = "statusLine") {
+  const btn = $(btnId);
+  const input = $(inputId);
   const old = btn.textContent;
   btn.disabled = true;
   btn.textContent = "选择中…";
-  $("statusLine").textContent = "已弹出选择窗口，选完回到这里…";
+  $(statusId).textContent = "已弹出选择窗口，选完回到这里…";
   try {
     const q = "?kind=" + encodeURIComponent(kind) +
               "&initial=" + encodeURIComponent(input.value.trim() || "");
     const d = await api("/api/browse" + q);
     if (d.cancelled || !d.path) {
-      $("statusLine").textContent = "已取消选择。";
+      $(statusId).textContent = "已取消选择。";
       return;
     }
     if (kind === "source") {
       input.value = d.path;
-      $("statusLine").textContent = "已选源目录。填写需求后点「预览」。";
+      $(statusId).textContent = "已选源目录。识别层/预览前记得检查上面填的参数。";
     } else {
       const base = ($("source").value.trim().split(/[\\/]/).filter(Boolean).pop()) || "edit";
       input.value = d.path.replace(/[\\/]+$/, "") + "/" + base + "_out";
-      $("statusLine").textContent = "已选输出位置（子目录名可改）。";
+      $(statusId).textContent = "已选输出位置（子目录名可改）。";
     }
   } catch (e) {
     showError("选择文件夹失败：\n" + e.message);
@@ -449,6 +559,7 @@ document.querySelectorAll("#pageTabs button").forEach((btn) => {
     $("page-single").hidden = page !== "single";
     $("page-batch").hidden = page !== "batch";
     $("page-db").hidden = page !== "db";
+    $("page-layer").hidden = page !== "layer";
   };
 });
 
@@ -766,6 +877,197 @@ $("btnPickImport").onclick = async () => {
     if (!d.cancelled && d.path) { $("dbImportPath").value = d.path; }
   } catch (e) { showError("选择文件夹失败：\n" + e.message); }
 };
+
+// ---- 层间平移（v4.2.0：滑移铁电堆叠构型） ----
+// 与「单文件」页的区别：参数由这个面板精确构造（选哪几层、移多少），
+// 不经自然语言理解 → 不会抄错层号；预览/写入复用同一套 job 流程。
+let layerCurrentJob = null;   // 预览产生的 Job；参数一变就作废
+let layerTableData = null;    // 最近一次识别的层表
+
+function invalidateLayerPreview(msg) {
+  if (!layerCurrentJob) return;   // 还没有预览就没什么可作废的
+  layerCurrentJob = null;
+  $("btnLayerWrite").disabled = true;
+  $("layerStatusLine").textContent = msg || "参数变了，请重新预览。";
+}
+
+function renderLayerTable(t) {
+  layerTableData = t;
+  const meta = `方式 ${t.method}` +
+    (t.method === "plane" && t.tol != null ? `（tol ${t.tol} Å）` : "") +
+    `；堆叠轴 ${t.axis_label}；面间距 ${t.plane_spacing} Å；共识别出 ${t.n_layers} 层`;
+  const warnHtml = (t.warnings || []).length
+    ? '<div class="hint">' + t.warnings.map(w => "⚠️ " + w).join("<br>") + "</div>" : "";
+  const rows = t.layers.map((ly) => {
+    const checked = ly.index === t.n_layers ? " checked" : "";  // 默认只选最上层
+    const hRange = Number(ly.h_min).toFixed(2) + "–" + Number(ly.h_max).toFixed(2);
+    return `<tr><td><input type="checkbox" class="layerChk" value="${ly.index}"${checked}></td>` +
+           `<td>${ly.index}</td><td>${ly.formula}</td><td>${ly.natoms}</td>` +
+           `<td>${hRange}</td><td>${Number(ly.thickness).toFixed(2)}</td></tr>`;
+  }).join("");
+  const gapRows = (t.gaps || []).map((g) => {
+    const label = g.vacuum ? `层 ${g.between[0]} ↔ 层 ${g.between[1]}（真空/环回）`
+                           : `层 ${g.between[0]} ↔ 层 ${g.between[1]}`;
+    return `<tr><td>${label}</td><td>${Number(g.gap).toFixed(2)} Å</td></tr>`;
+  }).join("");
+  $("layerTable").innerHTML =
+    `<div class="hint">${meta}</div>${warnHtml}` +
+    `<table class="batch"><thead><tr><th>选</th><th>层</th><th>成分</th><th>原子数</th>` +
+    `<th>高度范围 (Å)</th><th>层厚 (Å)</th></tr></thead><tbody>${rows}</tbody></table>` +
+    (gapRows ? `<table class="batch" style="margin-top:8px"><thead><tr><th>层间间隙</th><th>大小</th></tr></thead><tbody>${gapRows}</tbody></table>` : "");
+  $("layerTable").querySelectorAll(".layerChk").forEach((c) => {
+    c.onchange = () => invalidateLayerPreview("选择的层变了，请重新预览。");
+  });
+}
+
+async function detectLayers() {
+  const source = $("layerSource").value.trim();
+  if (!source) { showError("请先填源目录。"); return; }
+  showError("");
+  const btn = $("btnDetectLayers");
+  btn.disabled = true;
+  $("layerDetectLine").textContent = "识别中…";
+  try {
+    let q = "?source=" + encodeURIComponent(source) +
+            "&axis=" + encodeURIComponent($("layerAxis").value) +
+            "&method=" + encodeURIComponent($("layerMethod").value);
+    const tol = $("layerTol").value.trim();
+    if (tol) q += "&tol=" + encodeURIComponent(tol);
+    const d = await api("/api/layers" + q);
+    renderLayerTable(d);
+    const n = d.n_layers || 0;
+    $("layerDetectLine").textContent = n <= 1
+      ? "只识别出 1 层：单层没有“层间平移”可言（试试 plane 方式并调大 tol）。"
+      : `识别出 ${n} 层。已默认勾选最上层，确认后填位移点「预览」。`;
+  } catch (e) {
+    layerTableData = null;
+    $("layerTable").innerHTML = '<span class="meta">识别失败。</span>';
+    $("layerDetectLine").textContent = "识别失败。";
+    showError("识别层失败：\n" + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function setLayerChecks(sel) {   // "top" | "bottom" | "none"
+  const boxes = [...$("layerTable").querySelectorAll(".layerChk")];
+  if (!boxes.length) { $("layerStatusLine").textContent = "先点「识别层」。"; return; }
+  const maxIdx = boxes.length;
+  boxes.forEach((b) => {
+    b.checked = sel === "top" ? +b.value === maxIdx
+              : sel === "bottom" ? +b.value === 1
+              : false;
+  });
+  invalidateLayerPreview("选择的层变了，请重新预览。");
+}
+
+function layerSelection() {
+  return [...$("layerTable").querySelectorAll(".layerChk")]
+    .filter(b => b.checked).map(b => +b.value);
+}
+
+// 前端解析分数只是为了早报错；后端 _validate_shift 也会解析 "1/3"
+function parseShiftInput(id) {
+  const v = $(id).value.trim();
+  if (!v) return 0;
+  const m = v.match(/^([+-]?\d+(?:\.\d+)?)\s*\/\s*([+-]?\d+(?:\.\d+)?)$/);
+  if (m) {
+    const den = parseFloat(m[2]);
+    if (den === 0) throw new Error("分数分母不能是 0：" + v);
+    return parseFloat(m[1]) / den;
+  }
+  const f = parseFloat(v);
+  if (!isFinite(f)) throw new Error("位移要是数字或分数（1/3 这种）：" + v);
+  return f;
+}
+
+async function layerPreview() {
+  const source = $("layerSource").value.trim();
+  if (!source) { showError("请先填源目录。"); return; }
+  const layers = layerSelection();
+  if (!layers.length) { showError("请先点「识别层」，再勾选要平移的层。"); return; }
+  let shift;
+  try {
+    shift = [parseShiftInput("shiftA"), parseShiftInput("shiftB")];
+  } catch (e) {
+    showError(e.message);
+    return;
+  }
+  const body = {
+    source, layers, shift,
+    mode: $("shiftMode").value,
+    axis: $("layerAxis").value,
+    method: $("layerMethod").value,
+    name: $("layerOutName").value.trim(),
+  };
+  const tol = $("layerTol").value.trim();
+  if (tol) body.tol = tol;
+  showError("");
+  const btn = $("btnLayerPreview");
+  btn.disabled = true;
+  $("btnLayerWrite").disabled = true;
+  $("layerStatusLine").textContent = "正在预览（识别 → 试算 → diff）…";
+  try {
+    const d = await api("/api/layer/preview", {method: "POST", body: JSON.stringify(body)});
+    layerCurrentJob = d.job;
+    renderLogs(layerCurrentJob.logs, "layerTimeline");
+    renderSummary(layerCurrentJob, "layerSummary");
+    renderDiffs(layerCurrentJob, "layerTabs", "layerDiff");
+    const ok = (layerCurrentJob.summary || {}).ok !== false;
+    $("btnLayerWrite").disabled = !ok;
+    $("layerStatusLine").textContent = ok
+      ? "预览完成。看懂 diff（只动了选中层的坐标）后点「写入输出目录」。"
+      : "预览有 ERROR，已禁止写入。";
+  } catch (e) {
+    showError("预览失败：\n" + e.message);
+    $("layerStatusLine").textContent = "预览失败。";
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function layerWrite() {
+  if (!layerCurrentJob) return;
+  const btn = $("btnLayerWrite");
+  btn.disabled = true;
+  $("layerStatusLine").textContent = "正在写入…";
+  try {
+    const d = await api("/api/write", {method: "POST",
+      body: JSON.stringify({job_id: layerCurrentJob.id, confirm: true})});
+    layerCurrentJob = d.job;
+    renderLogs(layerCurrentJob.logs, "layerTimeline");
+    renderSummary(layerCurrentJob, "layerSummary");
+    $("layerStatusLine").textContent = "已写入：" + layerCurrentJob.output + "，可去 runs\\ 下取。";
+  } catch (e) {
+    showError("写入失败：\n" + e.message);
+    $("layerStatusLine").textContent = "写入失败，输出目录未改动。";
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("btnDetectLayers").onclick = detectLayers;
+$("btnLayerTop").onclick = () => setLayerChecks("top");
+$("btnLayerBottom").onclick = () => setLayerChecks("bottom");
+$("btnLayerNone").onclick = () => setLayerChecks("none");
+$("btnLayerPreview").onclick = layerPreview;
+$("btnLayerWrite").onclick = layerWrite;
+$("btnPickLayerSource").onclick = () => pickDir("source", "layerSource", "btnPickLayerSource", "layerStatusLine");
+$("layerMethod").onchange = () => {
+  $("layerTolBox").hidden = $("layerMethod").value !== "plane";
+};
+// 任何参数变化都作废旧预览（防止"预览 A，改参数，直接点写入"这种事故）
+["layerSource", "layerAxis", "layerMethod", "layerTol", "shiftA", "shiftB", "shiftMode", "layerOutName"]
+  .forEach((id) => {
+    $(id).addEventListener("input", () => invalidateLayerPreview());
+    $(id).addEventListener("change", () => invalidateLayerPreview());
+  });
+document.querySelectorAll("#fracQuick button").forEach((b) => {
+  b.onclick = () => {
+    $(b.dataset.set).value = b.dataset.v;
+    invalidateLayerPreview("位移变了，请重新预览。");
+  };
+});
 
 refreshStatus();
 dbRefreshKeyStatus();

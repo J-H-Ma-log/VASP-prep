@@ -879,18 +879,41 @@ def op_reorder_species(st: Structure, order: list[str]) -> tuple[Structure, str]
     return st2, f"按 {order} 重排元素（原子编号全部变化）"
 
 
+# mode 的别名归一表：文档/模型提示词里出现过 frac/fractional/cartesian 等写法，
+# 与实现（direct/cart）不一致，用户照文档写会直接报错；统一在这里收口。
+_MODE_ALIASES: dict[str, str] = {
+    "direct": "direct", "d": "direct",
+    "frac": "direct", "fractional": "direct", "fraction": "direct",
+    "cart": "cart", "cartesian": "cart", "angstrom": "cart",
+    "ang": "cart", "angstroem": "cart", "c": "cart",
+}
+
+
+def normalize_mode(mode: str) -> str:
+    """把 translate/shift_layer 的 mode 统一成 "direct"（分数）或 "cart"（Å）。
+
+    【为什么收口】v4.1 及之前：实现只认 direct/cart，README 写 frac/cart，
+        llm 提示词写 cartesian——三种写法两种意思，用户照文档写就报错。
+    """
+    s = str(mode).strip().lower()
+    out = _MODE_ALIASES.get(s)
+    if out is None:
+        raise StructureError(
+            f"mode 只能是 direct/frac（分数）或 cart/cartesian（Å），收到 {mode!r}")
+    return out
+
+
 def op_translate(st: Structure, vector: list[float], mode: str = "direct") -> tuple[Structure, str]:
     """整体平移。mode=direct 时 vector 是分数坐标增量，cart 时是 Å。"""
     if not (isinstance(vector, (list, tuple)) and len(vector) == 3):
         raise StructureError(f"translate 需要 3 个数，收到 {vector!r}")
     v = [float(x) for x in vector]
+    m = normalize_mode(mode)
     fracs = st.frac()
-    if mode == "cart":
+    if m == "cart":
         dv = vec_mat(v, inv3(st.lattice))
-    elif mode == "direct":
-        dv = v
     else:
-        raise StructureError("translate.mode 只能是 direct/cart")
+        dv = v
     st2 = Structure(
         comment=st.comment, scale_raw=1.0, lattice_raw=[list(r) for r in st.lattice],
         species=st.species, counts=list(st.counts), coords=[],

@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import threading
 import unittest
 import urllib.error
@@ -28,6 +29,10 @@ from vasp_core import service
 from vasp_core import webui
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# 真实双层 MoS2 样本（层间平移端点测试用）；理由同 test_service.py
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _fixtures import MOS2_POSCAR  # noqa: E402
 POSCAR_CU = """Cu fcc primitive
    1.00000000000000
      2.5527000000    0.0000000000    0.0000000000
@@ -367,6 +372,56 @@ class TestWeb(unittest.TestCase):
         status, data = self._post("/api/nope", {})
         self.assertEqual(status, 404)
         self.assertFalse(data["ok"])
+
+    # ---- 层间平移端点（v4.2.0）----
+
+    def _mos2_src(self, name: str = "mos2") -> Path:
+        src = self.tmp / name
+        src.mkdir()
+        (src / "POSCAR").write_text(MOS2_POSCAR, encoding="utf-8")
+        return src
+
+    def test_layers_endpoint(self):
+        status, body = self._get(
+            "/api/layers?source=" + urllib.parse.quote(str(self._mos2_src())))
+        self.assertEqual(status, 200, body)
+        data = json.loads(body)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["n_layers"], 2)
+        self.assertEqual(data["layers"][0]["formula"], "MoS2")
+        self.assertEqual(data["natoms"], 6)
+        self.assertEqual(data["layers"][0]["atom_indices"], [2, 5, 6])
+
+    def test_layers_endpoint_empty_source(self):
+        # _get 对 4xx 直接抛 HTTPError（与 test_ls_missing_dir 同款处理）
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._get("/api/layers?source=")
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("源目录", ctx.exception.read().decode("utf-8"))
+
+    def test_layer_preview_and_write(self):
+        status, data = self._post("/api/layer/preview", {
+            "source": str(self._mos2_src("mos2b")), "name": "layer_test",
+            "layers": "top", "shift": [0.5, 0.0], "mode": "direct",
+            "axis": "c", "method": "auto"})
+        self.assertEqual(status, 200, data)
+        job = data["job"]
+        self.assertTrue(job["summary"]["ok"])
+        self.assertEqual(job["summary"]["ops"][0]["op"], "shift_layer")
+        # 写入复用 /api/write：面板上的"写入"与单文件页是同一条链路
+        status, data = self._post("/api/write", {"job_id": job["id"], "confirm": True})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["job"]["written"])
+        out = Path(job["output"])
+        self.addCleanup(lambda: shutil.rmtree(out, ignore_errors=True))
+        self.assertTrue((out / "POSCAR").exists())
+
+    def test_layer_preview_missing_params(self):
+        status, data = self._post("/api/layer/preview",
+                                  {"source": str(self._mos2_src("mos2c"))})
+        self.assertEqual(status, 400)
+        self.assertFalse(data["ok"])
+        self.assertIn("层", data["error"])
 
 
 if __name__ == "__main__":

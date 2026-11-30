@@ -63,6 +63,7 @@ from .poscar import (
     op_wrap,
 )
 from .layers import op_shift_layer
+from .rotation import op_rotate_layer
 
 # calc 名 → INCAR 预设名；不在这里的名字直接拒绝，避免"猜"
 CALC_TO_PRESET = {
@@ -90,6 +91,7 @@ OP_SPECS: dict[str, tuple[set[str], set[str]]] = {
     "reorder_species": ({"order"}, set()),
     "translate": ({"vector"}, {"mode"}),
     "shift_layer": ({"layers", "shift"}, {"axis", "mode", "method", "tol"}),
+    "rotate_layer": ({"layers", "angle"}, {"axis", "about", "pivot", "unit", "method", "tol"}),
     "wrap": (set(), set()),
 }
 
@@ -316,6 +318,12 @@ def apply_ops(st: Structure, ops: list[dict]) -> tuple[Structure, list[dict]]:
                 # （tol 传了但 method=auto 时要报错，这个判断在算子内做）。
                 kw = {kk: item[kk] for kk in ("axis", "mode", "method", "tol") if kk in item}
                 cur, detail = op_shift_layer(cur, item["layers"], item["shift"], **kw)
+            elif name == "rotate_layer":
+                # 同 shift_layer：可选参数只透传用户写了的；pivot 可以是
+                # "center"/"origin"/[fx,fy,fz]（JSON 里就是三种形状）。
+                kw = {kk: item[kk] for kk in ("axis", "about", "pivot", "unit",
+                                              "method", "tol") if kk in item}
+                cur, detail = op_rotate_layer(cur, item["layers"], item["angle"], **kw)
             elif name == "wrap":
                 cur, detail = op_wrap(cur)
             elif name in EXT_OPS:

@@ -307,6 +307,37 @@ class TestStructuredOps(Base):
         with self.assertRaises(PrepError):
             service.detect_source_layers(str(empty))
 
+    # ---- 层间旋转（v4.3.0）----
+
+    def test_preview_rotate_convenience(self):
+        job = service.preview_rotate(
+            str(self._mos2_src("mos2r")), str(self.out),
+            layers="top", angle=60.0, axis=2, about="stack",
+            pivot="center", unit="deg", method="auto", tol=None, cfg=self.cfg)
+        self.assertTrue(job.summary["ok"])
+        op = job.recipe["structure"]["ops"][0]
+        self.assertEqual(op["op"], "rotate_layer")
+        self.assertEqual(op["layers"], "top")
+        self.assertEqual(op["angle"], 60.0)
+        self.assertEqual(op["about"], "stack")
+        self.assertNotIn("tol", op)          # tol=None 不写入配方
+        self.assertIn("60", job.summary["ops"][0]["detail"])
+
+    def test_preview_rotate_custom_pivot(self):
+        job = service.preview_rotate(
+            str(self._mos2_src("mos2s")), str(self.out),
+            layers=[2], angle=180.0, about="a", pivot=[0.5, "1/3", 0.5],
+            cfg=self.cfg)
+        self.assertTrue(job.summary["ok"])
+        self.assertEqual(job.recipe["structure"]["ops"][0]["pivot"], [0.5, "1/3", 0.5])
+        self.assertIn("180", job.summary["ops"][0]["detail"])
+
+    def test_preview_rotate_bad_angle(self):
+        with self.assertRaises(PrepError):
+            service.preview_rotate(
+                str(self._mos2_src("mos2t")), str(self.out),
+                layers="top", angle="abc", cfg=self.cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

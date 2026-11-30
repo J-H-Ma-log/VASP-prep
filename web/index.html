@@ -28,12 +28,12 @@
      右侧 1fr 整列空白，窗口拉大内容也不跟着长。
      现在：每个页签容器自己排两列，宽度随窗口伸缩。 */
   main { display: block; padding: 14px; }
-  #page-single, #page-layer { display: grid; grid-template-columns: 400px minmax(0, 1fr);
+  #page-single, #page-layer, #page-rotate { display: grid; grid-template-columns: 400px minmax(0, 1fr);
       gap: 14px; align-items: start; }
   #page-batch, #page-db { display: grid; grid-template-columns: minmax(0, 1fr);
       gap: 14px; align-items: start; }
   @media (max-width: 900px) {
-    #page-single, #page-batch, #page-db, #page-layer { grid-template-columns: 1fr; }
+    #page-single, #page-batch, #page-db, #page-layer, #page-rotate { grid-template-columns: 1fr; }
   }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
   .card h2 { font-size: 13px; margin: 0 0 10px; color: var(--dim); font-weight: 600; letter-spacing: .03em; }
@@ -88,7 +88,7 @@
   tr.st-ok td { color: #cfe8cf; } tr.st-error td { color: #ffb3b3; }
   tr.st-skip td { color: var(--dim); }
   /* 窄窗口下宽表格横向滚动，不把页面撑破 */
-  #bTable, #layerTable, #dbResults { overflow-x: auto; }
+  #bTable, #layerTable, #rotateTable, #dbResults { overflow-x: auto; }
 </style>
 </head>
 <body>
@@ -107,6 +107,7 @@
   <button data-page="batch">批量</button>
   <button data-page="db">数据库</button>
   <button data-page="layer">层间平移</button>
+  <button data-page="rotate">层间旋转</button>
 </nav>
 <div class="openbar">
   <button data-open="runs">查看 runs</button>
@@ -353,6 +354,142 @@
     </div>
   </section>
 </div><!-- /page-layer -->
+
+<div id="page-rotate" hidden>
+  <section class="card">
+    <h2>层间旋转 1. 选目录，识别层</h2>
+
+    <label>源目录（含 POSCAR 的文件夹，双层/多层结构）</label>
+    <div class="picker">
+      <input id="rotateSource" type="text" placeholder="点右边「选择…」用资源管理器挑">
+      <button id="btnPickRotateSource" type="button">选择…</button>
+    </div>
+    <div class="hint">层间旋转是滑移铁电的第二类堆叠自由度：晶胞不动，只把选中的层当刚体转。绕堆叠轴法向转的是高对称堆叠位（公度角）；绕面内轴翻 180° 可以把 Janus 材料的上下面互换。</div>
+
+    <label>输出名称（结果写到 runs\ 下这个文件夹）</label>
+    <div class="picker">
+      <input id="rotateOutName" type="text" placeholder="留空 = 源目录名_out，例如 mos2_rotate_60">
+    </div>
+    <div class="hint">结果固定写到 <code>vasp-prep\runs\&lt;名称&gt;\</code>；同名自动加 <code>_2</code>，不覆盖旧结果。</div>
+
+    <div class="row" style="align-items:flex-end">
+      <div>
+        <label>堆叠轴</label>
+        <select id="rotateAxis">
+          <option value="c" selected>c（默认：层沿 c 堆叠）</option>
+          <option value="a">a</option>
+          <option value="b">b</option>
+        </select>
+      </div>
+      <div>
+        <label>分层方式</label>
+        <select id="rotateMethod">
+          <option value="auto" selected>自动（按化学键合并原子面）</option>
+          <option value="plane">间隙（按 tol 合并原子面）</option>
+        </select>
+      </div>
+      <div id="rotateTolBox" hidden>
+        <label>面间隙容差 tol（Å，0.2–10）</label>
+        <input id="rotateTol" type="text" placeholder="默认 2.0">
+      </div>
+      <div>
+        <label>&nbsp;</label>
+        <button id="btnDetectLayersRot" type="button">识别层</button>
+      </div>
+    </div>
+    <div class="hint" id="rotateDetectLine">还没识别层。识别只读 POSCAR，不改任何东西。</div>
+
+    <div id="rotateTable"><span class="meta">识别后在这里逐层列出（成分/原子数/高度/厚度）。</span></div>
+
+    <div class="row">
+      <button id="btnRotTop" type="button">只选最上层</button>
+      <button id="btnRotBottom" type="button">只选最下层</button>
+      <button id="btnRotNone" type="button">清空</button>
+    </div>
+    <div class="hint">层号按堆叠方向从下往上排：1 = 最底层，最大号 = 最上层。不能把所有层全选——那等于转整个晶胞（周期性不允许），程序会直接报错。</div>
+
+    <div class="row">
+      <div>
+        <label>旋转轴 about</label>
+        <select id="rotateAbout">
+          <option value="stack" selected>堆叠轴法向（转公度角）</option>
+          <option value="a">绕 a 矢量翻 180°</option>
+          <option value="b">绕 b 矢量翻 180°</option>
+        </select>
+      </div>
+      <div>
+        <label>旋转角 angle</label>
+        <input id="rotateAngle" type="text" placeholder="例如 60（六方公度角）">
+      </div>
+      <div>
+        <label>单位 unit</label>
+        <select id="rotateUnit">
+          <option value="deg" selected>度（°）</option>
+          <option value="rad">弧度（rad）</option>
+        </select>
+      </div>
+    </div>
+    <div class="hint">公度角：六方晶胞是 60° 的倍数（60/120/180…），正交/四方是 90° 的倍数。非公度角度会破坏二维周期性，后端会拒绝并说明原因——先扩超胞再考虑非公度转角。选「绕 a/b 翻 180°」时角度必须是 180°。</div>
+    <div class="row" id="rotQuick">
+      <button type="button" data-v="60">60°</button>
+      <button type="button" data-v="120">120°</button>
+      <button type="button" data-v="180">180°</button>
+      <button type="button" data-v="-60">-60°</button>
+      <button type="button" data-v="240">240°</button>
+      <button type="button" data-v="300">300°</button>
+    </div>
+
+    <div class="row" style="align-items:flex-end">
+      <div>
+        <label>支点 pivot</label>
+        <select id="rotatePivot">
+          <option value="center" selected>层质心（每层绕自己的质心转）</option>
+          <option value="origin">晶胞原点</option>
+          <option value="custom">自定义分数点</option>
+        </select>
+      </div>
+    </div>
+    <div class="row" id="rotatePivotBox" hidden>
+      <div>
+        <label>fx</label>
+        <input id="rotatePivotX" type="text" placeholder="例如 0 或 1/3">
+      </div>
+      <div>
+        <label>fy</label>
+        <input id="rotatePivotY" type="text" placeholder="例如 0.5">
+      </div>
+      <div>
+        <label>fz</label>
+        <input id="rotatePivotZ" type="text" placeholder="高度分量一般填 0 或层高">
+      </div>
+    </div>
+    <div class="hint">支点决定"绕哪个点转"：绕层质心转不改变层的整体位置；绕原点/自定义点转会把层挪到别处（比如把层挪到晶胞另一端），适合配合周期性摆放堆叠位。</div>
+
+    <div class="row">
+      <button id="btnRotatePreview" class="primary">预览（不写文件）</button>
+      <button id="btnRotateWrite" class="ok" disabled>写入输出目录</button>
+    </div>
+    <div class="hint" id="rotateStatusLine">先「识别层」→ 勾选要转的层 → 选轴/角度/支点 → 「预览」，看懂 diff 再「写入」。</div>
+  </section>
+
+  <section style="display:grid; gap:14px;">
+    <div class="card">
+      <h2>层间旋转 2. 过程（程序在做什么）</h2>
+      <div id="rotateTimeline" class="timeline"><div class="meta">等待预览…</div></div>
+    </div>
+
+    <div class="card">
+      <h2>层间旋转 3. 预览结果</h2>
+      <div id="rotateSummary" class="kv"><span class="meta">还没有预览结果。</span></div>
+    </div>
+
+    <div class="card">
+      <h2>层间旋转 4. 最终 diff（源文件 → 新文件）</h2>
+      <div id="rotateTabs" class="tabs"></div>
+      <pre id="rotateDiff" class="diff meta">（预览后在这里显示 diff）</pre>
+    </div>
+  </section>
+</div><!-- /page-rotate -->
 </main>
 
 <script>
@@ -579,6 +716,7 @@ document.querySelectorAll("#pageTabs button").forEach((btn) => {
     $("page-batch").hidden = page !== "batch";
     $("page-db").hidden = page !== "db";
     $("page-layer").hidden = page !== "layer";
+    $("page-rotate").hidden = page !== "rotate";
   };
 });
 
@@ -910,7 +1048,9 @@ function invalidateLayerPreview(msg) {
   $("layerStatusLine").textContent = msg || "参数变了，请重新预览。";
 }
 
-function renderLayerTable(t) {
+// 层表渲染同时给"层间平移"和"层间旋转"两个页面用：tableId/invalidate 由
+// 调用方传，默认值保持层间平移页的行为（勾选框都用 .layerChk，按容器取）。
+function renderLayerTable(t, tableId = "layerTable", invalidate = invalidateLayerPreview) {
   layerTableData = t;
   const meta = `方式 ${t.method}` +
     (t.method === "plane" && t.tol != null ? `（tol ${t.tol} Å）` : "") +
@@ -929,13 +1069,13 @@ function renderLayerTable(t) {
                            : `层 ${g.between[0]} ↔ 层 ${g.between[1]}`;
     return `<tr><td>${label}</td><td>${Number(g.gap).toFixed(2)} Å</td></tr>`;
   }).join("");
-  $("layerTable").innerHTML =
+  $(tableId).innerHTML =
     `<div class="hint">${meta}</div>${warnHtml}` +
     `<table class="batch"><thead><tr><th>选</th><th>层</th><th>成分</th><th>原子数</th>` +
     `<th>高度范围 (Å)</th><th>层厚 (Å)</th></tr></thead><tbody>${rows}</tbody></table>` +
     (gapRows ? `<table class="batch" style="margin-top:8px"><thead><tr><th>层间间隙</th><th>大小</th></tr></thead><tbody>${gapRows}</tbody></table>` : "");
-  $("layerTable").querySelectorAll(".layerChk").forEach((c) => {
-    c.onchange = () => invalidateLayerPreview("选择的层变了，请重新预览。");
+  $(tableId).querySelectorAll(".layerChk").forEach((c) => {
+    c.onchange = () => invalidate("选择的层变了，请重新预览。");
   });
 }
 
@@ -968,16 +1108,17 @@ async function detectLayers() {
   }
 }
 
-function setLayerChecks(sel) {   // "top" | "bottom" | "none"
-  const boxes = [...$("layerTable").querySelectorAll(".layerChk")];
-  if (!boxes.length) { $("layerStatusLine").textContent = "先点「识别层」。"; return; }
+function setLayerChecks(sel, tableId = "layerTable", statusId = "layerStatusLine",
+                        invalidate = invalidateLayerPreview) {   // "top" | "bottom" | "none"
+  const boxes = [...$(tableId).querySelectorAll(".layerChk")];
+  if (!boxes.length) { $(statusId).textContent = "先点「识别层」。"; return; }
   const maxIdx = boxes.length;
   boxes.forEach((b) => {
     b.checked = sel === "top" ? +b.value === maxIdx
               : sel === "bottom" ? +b.value === 1
               : false;
   });
-  invalidateLayerPreview("选择的层变了，请重新预览。");
+  invalidate("选择的层变了，请重新预览。");
 }
 
 function layerSelection() {
@@ -1085,6 +1226,174 @@ document.querySelectorAll("#fracQuick button").forEach((b) => {
   b.onclick = () => {
     $(b.dataset.set).value = b.dataset.v;
     invalidateLayerPreview("位移变了，请重新预览。");
+  };
+});
+
+// ---- 层间旋转（v4.3.0：滑移铁电第二类堆叠自由度） ----
+// 与"层间平移"同一套路：面板精确构造参数 → /api/rotate/preview → 写入复用
+// /api/write。公度角/180° 限制在后端算子里做（错误消息能给出"60° 的倍数"
+// 这种用户能看懂的解释），前端只做最便宜的提前拦截（空输入、非数字角度）。
+let rotateCurrentJob = null;
+let rotateTableData = null;
+
+function invalidateRotatePreview(msg) {
+  if (!rotateCurrentJob) return;
+  rotateCurrentJob = null;
+  $("btnRotateWrite").disabled = true;
+  $("rotateStatusLine").textContent = msg || "参数变了，请重新预览。";
+}
+
+async function detectLayersRot() {
+  const source = $("rotateSource").value.trim();
+  if (!source) { showError("请先填源目录。"); return; }
+  showError("");
+  const btn = $("btnDetectLayersRot");
+  btn.disabled = true;
+  $("rotateDetectLine").textContent = "识别中…";
+  try {
+    let q = "?source=" + encodeURIComponent(source) +
+            "&axis=" + encodeURIComponent($("rotateAxis").value) +
+            "&method=" + encodeURIComponent($("rotateMethod").value);
+    const tol = $("rotateTol").value.trim();
+    if (tol) q += "&tol=" + encodeURIComponent(tol);
+    const d = await api("/api/layers" + q);
+    rotateTableData = d;
+    renderLayerTable(d, "rotateTable", invalidateRotatePreview);
+    const n = d.n_layers || 0;
+    $("rotateDetectLine").textContent = n <= 1
+      ? "只识别出 1 层：单层没有“层间旋转”可言（试试 plane 方式并调大 tol）。"
+      : `识别出 ${n} 层。已默认勾选最上层，确认后选轴/角度/支点点「预览」。`;
+  } catch (e) {
+    rotateTableData = null;
+    $("rotateTable").innerHTML = '<span class="meta">识别失败。</span>';
+    $("rotateDetectLine").textContent = "识别失败。";
+    showError("识别层失败：\n" + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function rotateSelection() {
+  return [...$("rotateTable").querySelectorAll(".layerChk")]
+    .filter(b => b.checked).map(b => +b.value);
+}
+
+// 前端解析支点分数只是为了早报错；后端 _parse_pivot_component 也接受 "1/3"
+function parsePivotInput(id) {
+  const v = $(id).value.trim();
+  if (!v) return 0;
+  const m = v.match(/^([+-]?\d+(?:\.\d+)?)\s*\/\s*([+-]?\d+(?:\.\d+)?)$/);
+  if (m) {
+    const den = parseFloat(m[2]);
+    if (den === 0) throw new Error("支点分数分母不能是 0：" + v);
+    return parseFloat(m[1]) / den;
+  }
+  const f = parseFloat(v);
+  if (!isFinite(f)) throw new Error("支点分量要是数字或分数（1/3 这种）：" + v);
+  return f;
+}
+
+async function rotatePreview() {
+  const source = $("rotateSource").value.trim();
+  if (!source) { showError("请先填源目录。"); return; }
+  const layers = rotateSelection();
+  if (!layers.length) { showError("请先点「识别层」，再勾选要旋转的层。"); return; }
+  const angleTxt = $("rotateAngle").value.trim();
+  if (!angleTxt) { showError("请填旋转角度（例如 60）。"); return; }
+  const angle = parseFloat(angleTxt);
+  if (!isFinite(angle)) { showError("旋转角度要是数字：" + angleTxt); return; }
+  const about = $("rotateAbout").value;
+  if (about !== "stack" && isFinite(angle) && Math.abs(((angle % 360) + 360) % 360 - 180) > 1e-9
+      && Math.abs(((angle % 360) + 360) % 360) > 1e-9) {
+    showError("绕面内轴只支持 180° 翻层；其他角度请把 about 换成「堆叠轴法向」。");
+    return;
+  }
+  let pivot = $("rotatePivot").value;
+  if (pivot === "custom") {
+    try {
+      pivot = [parsePivotInput("rotatePivotX"), parsePivotInput("rotatePivotY"),
+               parsePivotInput("rotatePivotZ")];
+    } catch (e) {
+      showError(e.message);
+      return;
+    }
+  }
+  const body = {
+    source, layers, angle, about, pivot,
+    unit: $("rotateUnit").value,
+    axis: $("rotateAxis").value,
+    method: $("rotateMethod").value,
+    name: $("rotateOutName").value.trim(),
+  };
+  const tol = $("rotateTol").value.trim();
+  if (tol) body.tol = tol;
+  showError("");
+  const btn = $("btnRotatePreview");
+  btn.disabled = true;
+  $("btnRotateWrite").disabled = true;
+  $("rotateStatusLine").textContent = "正在预览（识别 → 公度校验 → 试算 → diff）…";
+  try {
+    const d = await api("/api/rotate/preview", {method: "POST", body: JSON.stringify(body)});
+    rotateCurrentJob = d.job;
+    renderLogs(rotateCurrentJob.logs, "rotateTimeline");
+    renderSummary(rotateCurrentJob, "rotateSummary");
+    renderDiffs(rotateCurrentJob, "rotateTabs", "rotateDiff");
+    const ok = (rotateCurrentJob.summary || {}).ok !== false;
+    $("btnRotateWrite").disabled = !ok;
+    $("rotateStatusLine").textContent = ok
+      ? "预览完成。看懂 diff（只动了选中层的坐标、晶格没动）后点「写入输出目录」。"
+      : "预览有 ERROR，已禁止写入。";
+  } catch (e) {
+    showError("预览失败：\n" + e.message);
+    $("rotateStatusLine").textContent = "预览失败（角度不公度也会在这里提示）。";
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function rotateWrite() {
+  if (!rotateCurrentJob) return;
+  const btn = $("btnRotateWrite");
+  btn.disabled = true;
+  $("rotateStatusLine").textContent = "正在写入…";
+  try {
+    const d = await api("/api/write", {method: "POST",
+      body: JSON.stringify({job_id: rotateCurrentJob.id, confirm: true})});
+    rotateCurrentJob = d.job;
+    renderLogs(rotateCurrentJob.logs, "rotateTimeline");
+    renderSummary(rotateCurrentJob, "rotateSummary");
+    $("rotateStatusLine").textContent = "已写入：" + rotateCurrentJob.output + "，可去 runs\\ 下取。";
+  } catch (e) {
+    showError("写入失败：\n" + e.message);
+    $("rotateStatusLine").textContent = "写入失败，输出目录未改动。";
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("btnDetectLayersRot").onclick = detectLayersRot;
+$("btnRotTop").onclick = () => setLayerChecks("top", "rotateTable", "rotateStatusLine", invalidateRotatePreview);
+$("btnRotBottom").onclick = () => setLayerChecks("bottom", "rotateTable", "rotateStatusLine", invalidateRotatePreview);
+$("btnRotNone").onclick = () => setLayerChecks("none", "rotateTable", "rotateStatusLine", invalidateRotatePreview);
+$("btnRotatePreview").onclick = rotatePreview;
+$("btnRotateWrite").onclick = rotateWrite;
+$("btnPickRotateSource").onclick = () => pickDir("source", "rotateSource", "btnPickRotateSource", "rotateStatusLine");
+$("rotateMethod").onchange = () => {
+  $("rotateTolBox").hidden = $("rotateMethod").value !== "plane";
+};
+$("rotatePivot").onchange = () => {
+  $("rotatePivotBox").hidden = $("rotatePivot").value !== "custom";
+};
+["rotateSource", "rotateAxis", "rotateMethod", "rotateTol", "rotateAngle",
+ "rotateUnit", "rotateAbout", "rotatePivot", "rotateOutName"]
+  .forEach((id) => {
+    $(id).addEventListener("input", () => invalidateRotatePreview());
+    $(id).addEventListener("change", () => invalidateRotatePreview());
+  });
+document.querySelectorAll("#rotQuick button").forEach((b) => {
+  b.onclick = () => {
+    $("rotateAngle").value = b.dataset.v;
+    invalidateRotatePreview("角度变了，请重新预览。");
   };
 });
 

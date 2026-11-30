@@ -167,6 +167,7 @@ python -m vasp_core.prep myrun/recipe.json --write --out runs/cu_relax
 | `reorder_species` | `order: ["Cu","Co"]` | 重排元素顺序（记得同步 POTCAR！） |
 | `translate` | `vector`, `mode: direct/frac/cart/cartesian` | 整体平移（direct 与 frac 等价；cart 按 Å） |
 | `shift_layer` | `layers`, `shift`, `axis`(可选), `mode`(可选), `method`(可选), `tol`(可选) | 层间平移（v4.2.0，见第 17 节） |
+| `rotate_layer` | `layers`, `angle`, `axis`(可选), `about`(可选), `pivot`(可选), `unit`(可选), `method`(可选), `tol`(可选) | 层间旋转（v4.3.0，见第 18 节） |
 | `wrap` | — | 把所有原子折回原胞 |
 
 **顺序很重要**：索引指的是"执行到这一步时的结构"。
@@ -560,7 +561,7 @@ key 只用于请求头，不会写进 `SOURCE.json`。
   author  = {Ma, Junhao},
   title   = {vasp-prep: 自然语言驱动的 VASP 前处理工具},
   year    = {2026},
-  version = {4.2.1},
+  version = {4.3.0},
   url     = {https://github.com/J-H-Ma-log/vasp-prep},
   note    = {MIT License}
 }
@@ -605,3 +606,59 @@ python -m vasp_core.layers my\POSCAR --method plane --tol 1.5 --json
 聚类成**原子面**，再合并成**材料层**：auto 用共价半径判据（相邻面任意原子对
 最小镜像距离 < 1.2×共价半径和，如 Mo–S），plane 用间隙阈值。层按高度从下往上
 编号。平移后自动做最小镜像距离检查，原子重叠（< 0.8 Å）会给出警告。
+
+---
+
+## 18. 层间旋转（v4.3.0，滑移铁电堆叠构型）
+
+滑移铁电的第二类堆叠自由度：选中若干层做**刚体旋转**，晶胞、层间距、
+元素与原子顺序都不变。与层间平移共用同一套分层与选层接口（第 17.4 节）。
+
+### 18.1 三种转轴
+
+| `about` | 转轴 | 允许角度 | 用途 |
+| --- | --- | --- | --- |
+| `stack`（默认） | 堆叠轴的层面法向 | 公度角即可 | 面内 twist：MoS₂ 双层转 60°，S 从正对位到空心位 |
+| `a` / `b` / `c` | 对应晶格矢量方向 | 只能 180° | 翻层（Janus 材料），层高度会镜像 |
+
+绕面内晶格矢量只允许 180°：其他角度会让层倾斜离开层面、破坏二维周期性，
+算子直接拒绝。
+
+### 18.2 公度校验（为什么 45° 会被拒）
+
+晶胞不动、只转层时，层的两个面内晶格矢量转完必须还能写成原矢量组的整数
+组合（行列式 ±1），否则该层与晶胞不再公度、周期性破缺。算子自动校验并在
+拒绝时给出具体解释（六方晶胞公度角是 60° 的倍数，正交/四方是 90° 的倍数）。
+60° 是真新构型：1H 层的 S 从 honeycomb 正对位转到空心位。
+
+### 18.3 网页（推荐）
+
+「层间旋转」页签：选源目录 → 识别层（与层间平移同款）→ 勾选层（默认最上层）
+→ 选转轴/角度（60/120/180 快捷键）/支点 → 预览 → 写入。支点三选：
+`center`（各层绕自己质心，多选层时互不影响）、`origin`（晶胞原点）、
+`custom`（分数坐标，接受 `1/3` 这类分数写法）。
+
+### 18.4 配方与命令行
+
+```json
+{"op": "rotate_layer",
+ "layers": "top", "angle": 60,
+ "axis": "c", "about": "stack", "pivot": "center", "unit": "deg"}
+```
+
+角度单位默认度（`unit: "rad"` 可用弧度）；`axis`/`method`/`tol` 与 shift_layer
+同义（分层方式复用）。写进 recipe.json 后：
+
+```bash
+python -m vasp_core.prep recipe.json          # 干跑
+python -m vasp_core.prep recipe.json --write  # 写入
+```
+
+也可以在网页「层间旋转」面板直接操作，预览 diff 后写入。
+
+### 18.5 刚体性与安全检查
+
+旋转是真正的刚体变换（Rodrigues 公式），层内原子两两距离逐位不变；
+绕堆叠轴旋转时每个原子的层高精确不变（层间距、真空都不动）。转完自动做
+最小镜像距离碰撞检查（与 shift_layer 同款，< 0.8 Å 警告），`pivot: center`
+时多选的每层绕各自质心独立转，`origin`/`custom` 则共用一个支点。

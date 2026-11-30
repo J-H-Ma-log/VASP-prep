@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use this software in your research, please cite it as below."
+title: "vasp-prep: 自然语言驱动的 VASP 前处理工具"
+type: software
+authors:
+  - family-names: "Ma"
+    given-names: "Junhao"
+    email: "mjh2847619195@163.com"
+    # orcid: "https://orcid.org/0000-0000-0000-0000"   
+version: 4.1.1
+date-released: "2026-11-29"
+repository-code: "https://github.com/J-H-Ma-log/vasp-prep"
+url: "https://github.com/J-H-Ma-log/vasp-prep"
+license: MIT
+keywords:
+  - VASP
+  - DFT
+  - POSCAR
+  - INCAR
+  - KPOINTS
+  - large language model
+  - materials science

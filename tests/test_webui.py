@@ -423,6 +423,39 @@ class TestWeb(unittest.TestCase):
         self.assertFalse(data["ok"])
         self.assertIn("层", data["error"])
 
+    # ---- 层间旋转端点（v4.3.0）----
+
+    def test_rotate_preview_and_write(self):
+        status, data = self._post("/api/rotate/preview", {
+            "source": str(self._mos2_src("mos2r")), "name": "rotate_test",
+            "layers": "top", "angle": 60.0, "about": "stack",
+            "pivot": "center", "unit": "deg", "axis": "c", "method": "auto"})
+        self.assertEqual(status, 200, data)
+        job = data["job"]
+        self.assertTrue(job["summary"]["ok"])
+        self.assertEqual(job["summary"]["ops"][0]["op"], "rotate_layer")
+        # 写入复用 /api/write
+        status, data = self._post("/api/write", {"job_id": job["id"], "confirm": True})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["job"]["written"])
+        out = Path(job["output"])
+        self.addCleanup(lambda: shutil.rmtree(out, ignore_errors=True))
+        self.assertTrue((out / "POSCAR").exists())
+
+    def test_rotate_preview_missing_params(self):
+        status, data = self._post("/api/rotate/preview",
+                                  {"source": str(self._mos2_src("mos2u"))})
+        self.assertEqual(status, 400)
+        self.assertFalse(data["ok"])
+        self.assertIn("角度", data["error"])
+
+    def test_rotate_preview_bad_angle(self):
+        status, data = self._post("/api/rotate/preview", {
+            "source": str(self._mos2_src("mos2v")), "layers": "top", "angle": "abc"})
+        self.assertEqual(status, 400)
+        self.assertFalse(data["ok"])
+        self.assertIn("数字", data["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

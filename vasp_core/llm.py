@@ -136,6 +136,7 @@ SYSTEM_PROMPT = """你是 VASP 前处理的"翻译器"。用户会用中文描�
 - reorder_species: {"op":"reorder_species","order":["Cu","O"]}
 - translate: {"op":"translate","vector":[dx,dy,dz],"mode":"direct"}   （mode 只能是 direct（分数）或 cart（Å））
 - shift_layer: {"op":"shift_layer","layers":"top","shift":[0.5,0.0],"mode":"direct"}   （层间平移：只动选中的层，面内 [Δa,Δb]；layers 可以是层号/层号列表/"top"/"bottom"；mode direct=分数或 cart=Å；可选 axis:"c"、method:"auto"|"plane"、tol:2.0）
+- rotate_layer: {"op":"rotate_layer","layers":"top","angle":60,"about":"stack","pivot":"center","unit":"deg"}   （层间旋转：晶胞不动只转选中的层；about "stack"=绕层面法向转公度角（六方 60° 的倍数）、"a"/"b"=绕面内晶格矢量翻 180°；pivot "center"=层质心/"origin"=晶胞原点/[fx,fy,fz]=分数点；非公度角度会被拒绝，不要硬写）
 - surface: {"op":"surface","miller":[1,1,1],"layers":4,"vacuum":15.0,"fix_layers":0}
 - adsorbate: {"op":"adsorbate","species":"N","site":"ontop","height":2.0}
 - fix_layers: {"op":"fix_layers","n_layers":2,"tol":0.1,"axes":"123"}
@@ -150,6 +151,7 @@ SYSTEM_PROMPT = """你是 VASP 前处理的"翻译器"。用户会用中文描�
 4) 危险键（DFT+U、泛函、NELECT、磁序设置）一律放进 needs_human，不要写进 overrides。
 5) 中文里的百分比：拉伸 2% = strain 对角 0.02。
 6) "上面那层/顶层滑移 x"这类层间平移：用 shift_layer；用户没说清是哪层、位移多少时，宁可放进 needs_human，不要猜层号。
+7) "转 45°/旋转某层"这类层间旋转：用 rotate_layer，但只写公度角（六方 60° 的倍数）；用户要非公度角或说不清绕什么轴转时，放进 needs_human。
 """
 
 

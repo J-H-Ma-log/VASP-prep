@@ -16,6 +16,8 @@
     POST /api/preview      {source, output, text} → 读文件/理解/试算/diff
     POST /api/layer/preview {source, layers, shift, mode, axis, method, tol}
                            → 层间平移（结构化面板，不经自然语言理解）
+    POST /api/rotate/preview {source, layers, angle, about, pivot, axis, unit, method, tol}
+                             → 层间旋转（结构化面板，不经自然语言理解）
     POST /api/write        {job_id, confirm:true} → 真正写入输出目录
     错误统一返回 {"ok": false, "error": "..."}，网页上直接显示。
 
@@ -210,7 +212,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/4.2.1"
+    server_version = "vasp-prep/4.3.0"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -413,6 +415,34 @@ class Handler(BaseHTTPRequestHandler):
                         method=str(data.get("method") or "auto"),
                         tol=data.get("tol"),
                         cfg=CFG, name=name or "layer_shift",
+                    )
+                return self._json(200, {"ok": True, "job": job.to_dict()})
+            if path == "/api/rotate/preview":
+                # 结构化"层间旋转"入口：与 /api/layer/preview 同一模式——参数由
+                # 网页面板构造，校验（公度角、180° 翻层限制、层号）都在算子里做，
+                # 400 的错误消息才能带上"60° 的倍数"这种用户能看懂的细节。
+                # pivot 三种形状原样放行：字符串关键字或 [fx,fy,fz] 数组。
+                source = str(data.get("source") or "").strip()
+                name = str(data.get("name") or "").strip()
+                layers = data.get("layers")
+                angle = data.get("angle")
+                if not source:
+                    raise PrepError("请先选源目录")
+                if layers is None or angle is None:
+                    raise PrepError("请选择要旋转的层并填写旋转角度")
+                if isinstance(angle, bool) or not isinstance(angle, (int, float)):
+                    raise PrepError("旋转角度必须是数字（单位由 unit 决定，默认度）")
+                with _PREP_LOCK:
+                    job = service.preview_rotate(
+                        source, _run_output_path(source, name),
+                        layers=layers, angle=angle,
+                        axis=data.get("axis", 2),
+                        about=str(data.get("about") or "stack"),
+                        pivot=data.get("pivot", "center"),
+                        unit=str(data.get("unit") or "deg"),
+                        method=str(data.get("method") or "auto"),
+                        tol=data.get("tol"),
+                        cfg=CFG, name=name or "layer_rotate",
                     )
                 return self._json(200, {"ok": True, "job": job.to_dict()})
             if path == "/api/batch/preview":

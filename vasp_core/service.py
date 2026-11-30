@@ -490,6 +490,27 @@ def preview_layer(source: str, output: str, *, layers, shift,
     return preview_ops(source, output, [op], cfg=cfg, request=request, name=name)
 
 
+def preview_rotate(source: str, output: str, *, layers, angle,
+                   axis=2, about: str = "stack", pivot="center", unit: str = "deg",
+                   method: str = "auto", tol=None,
+                   cfg: Config | None = None, name: str = "layer_rotate") -> Job:
+    """层间旋转的便捷入口：把面板参数包成 rotate_layer 算子再走 preview_ops。
+
+    pivot 三种形状都原样透传（"center"/"origin"/[fx,fy,fz]），
+    公度校验、180° 限制等硬约束都在算子里，这里不做二次判断。
+    """
+    op: dict = {"op": "rotate_layer", "layers": layers, "angle": angle,
+                "axis": axis, "about": about, "pivot": pivot,
+                "unit": unit, "method": method}
+    if tol is not None:
+        op["tol"] = tol
+    pivot_txt = (str(pivot) if not isinstance(pivot, (list, tuple))
+                 else f"分数 {list(pivot)}")
+    request = (f"层间旋转：层 {layers}，转 {angle}°，绕 {about}，{pivot_txt}，"
+               f"轴 {axis}，方式 {method}" + (f"，tol {tol}" if tol is not None else ""))
+    return preview_ops(source, output, [op], cfg=cfg, request=request, name=name)
+
+
 def detect_source_layers(source: str | Path, axis=2, method: str = "auto", tol=None) -> dict:
     """读源目录的 POSCAR 做层识别，返回 LayerTable.to_dict() + 源信息（只读）。
 

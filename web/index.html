@@ -94,6 +94,7 @@
 <body>
 <header>
   <h1>VASP 前处理</h1>
+  <span id="versionBadge" class="badge" title="服务端版本（webui 进程里的代码版本；与网页文件无关）">v?（未连接）</span>
   <span id="modelBadge" class="badge">正在检测模型…</span>
   <span id="modeBadge" class="badge">检测运行模式…</span>
   <span class="badge">只监听本机 127.0.0.1</span>
@@ -514,6 +515,13 @@ async function api(path, opts) {
 async function refreshStatus() {
   try {
     const d = await api("/api/status");
+    // 服务端版本：网页是每次从磁盘读的，Python 路由只在启动时加载——
+    // 两者不一致时（新网页 + 旧进程）表现为"没有这个接口"，先看这里。
+    const vb = $("versionBadge");
+    if (d.version) {
+      vb.textContent = "服务端 v" + d.version;
+      vb.className = "badge on";
+    }
     const m = d.model;
     const badge = $("modelBadge");
     if (m.available) {

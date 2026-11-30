@@ -456,6 +456,26 @@ class TestWeb(unittest.TestCase):
         self.assertFalse(data["ok"])
         self.assertIn("数字", data["error"])
 
+    # ---- 单实例保护（v4.3.1）----
+    # 背景：http.server 默认 allow_reuse_address=True，两个 webui 进程能同时
+    # 监听同一个端口，连接随机落到新旧两份代码上——网页表现为"有时能预览、
+    # 有时报没有这个接口"。这里锁住"不允许第二个实例绑同一端口"。
+
+    def test_second_instance_cannot_bind_same_port(self):
+        first = webui._Server(("127.0.0.1", 0), webui.Handler)
+        self.addCleanup(first.server_close)
+        port = first.server_address[1]
+        with self.assertRaises(OSError) as ctx:
+            webui._Server(("127.0.0.1", port), webui.Handler)
+        self.assertIn(getattr(ctx.exception, "winerror", 0) or 98, (98, 10048))
+
+    def test_existing_webui_is_detected(self):
+        # 用本类起着的真服务探一次：应能拿到 /api/status 且带版本号
+        info = webui._existing_webui("127.0.0.1", self.port)
+        self.assertIsNotNone(info)
+        self.assertTrue(info.get("ok"))
+        self.assertTrue(info.get("version"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -165,7 +165,8 @@ python -m vasp_core.prep myrun/recipe.json --write --out runs/cu_relax
 | `vacuum` | `axis`, `thickness`, `place` | 加真空（center 两侧各一半） |
 | `fix_atoms` | `indices`, `axes: [true,true,true]` | 打开 Selective dynamics |
 | `reorder_species` | `order: ["Cu","Co"]` | 重排元素顺序（记得同步 POTCAR！） |
-| `translate` | `vector`, `mode: frac/cart` | 平移 |
+| `translate` | `vector`, `mode: direct/frac/cart/cartesian` | 整体平移（direct 与 frac 等价；cart 按 Å） |
+| `shift_layer` | `layers`, `shift`, `axis`(可选), `mode`(可选), `method`(可选), `tol`(可选) | 层间平移（v4.2.0，见第 17 节） |
 | `wrap` | — | 把所有原子折回原胞 |
 
 **顺序很重要**：索引指的是"执行到这一步时的结构"。
@@ -559,7 +560,48 @@ key 只用于请求头，不会写进 `SOURCE.json`。
   author  = {Ma, Junhao},
   title   = {vasp-prep: 自然语言驱动的 VASP 前处理工具},
   year    = {2026},
-  version = {4.1.1},
+  version = {4.2.0},
   url     = {https://github.com/J-H-Ma-log/vasp-prep},
   note    = {MIT License}
 }
+
+---
+
+## 17. 层间平移（v4.2.0，滑移铁电堆叠构型）
+
+二维滑移铁电计算的核心操作之一：**只把选中的层沿面内方向平移**，其余层不动，
+晶格、层间距、元素与原子顺序都不变。典型用法是把双层 MoS₂ 的顶层滑移 1/3、1/2
+取高对称堆叠位，扫能量/极化曲线。
+
+### 17.1 网页（推荐）
+
+「层间平移」页签：选源目录 → 识别层 → 勾选要动的层（默认最上层）→
+填位移（支持 `1/3` 这类分数）→ 预览 → 写入。识别出的层带成分（如 Mo2S4）、
+原子数、高度范围与层间间隙。
+
+### 17.2 配方
+
+```json
+{"op": "shift_layer",
+ "layers": "top",          // 层号（1 基）、层号列表、或 "top"/"bottom"；1=最底层
+ "shift": [0.5, 0.0],      // 面内 [Δa, Δb]；mode=direct 时是晶格的几分之几，支持 "1/3" 这类字符串
+ "mode": "direct",         // direct（分数）或 cart（埃），默认 direct
+ "axis": "c",              // 堆叠轴 a/b/c 或 0/1/2，默认 c
+ "method": "auto",         // auto=按化学键合并原子面（默认）；plane=按 tol 合并
+ "tol": 2.0}               // 仅 plane 用：相邻原子面间隙 ≤ tol Å 合成一层（0.2–10，默认 2.0）
+```
+
+### 17.3 命令行
+
+```bash
+# 只看分层结果（不建配方）：
+python -m vasp_core.layers runs\mos2_2x2x1\POSCAR --axis c --method auto
+python -m vasp_core.layers my\POSCAR --method plane --tol 1.5 --json
+```
+
+### 17.4 分层怎么算
+
+沿堆叠轴把原子投影成分数坐标（自动处理跨晶界 z≈0/1 的原子），先按 0.35 Å
+聚类成**原子面**，再合并成**材料层**：auto 用共价半径判据（相邻面任意原子对
+最小镜像距离 < 1.2×共价半径和，如 Mo–S），plane 用间隙阈值。层按高度从下往上
+编号。平移后自动做最小镜像距离检查，原子重叠（< 0.8 Å）会给出警告。

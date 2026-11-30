@@ -1,4 +1,4 @@
-﻿"""本地模型接入层：探测 Ollama / 调 chat/completions / 兜底规则。
+"""本地模型接入层：探测 Ollama / 调 chat/completions / 兜底规则。
 
 【这条链的分工，先讲清楚】
     你打一句中文
@@ -134,7 +134,8 @@ SYSTEM_PROMPT = """你是 VASP 前处理的"翻译器"。用户会用中文描�
 - vacuum: {"op":"vacuum","thickness":15.0,"axis":2,"place":"center"}
 - fix_atoms: {"op":"fix_atoms","indices":[N,...],"axes":"123"}
 - reorder_species: {"op":"reorder_species","order":["Cu","O"]}
-- translate: {"op":"translate","vector":[dx,dy,dz],"mode":"cartesian"}
+- translate: {"op":"translate","vector":[dx,dy,dz],"mode":"direct"}   （mode 只能是 direct（分数）或 cart（Å））
+- shift_layer: {"op":"shift_layer","layers":"top","shift":[0.5,0.0],"mode":"direct"}   （层间平移：只动选中的层，面内 [Δa,Δb]；layers 可以是层号/层号列表/"top"/"bottom"；mode direct=分数或 cart=Å；可选 axis:"c"、method:"auto"|"plane"、tol:2.0）
 - surface: {"op":"surface","miller":[1,1,1],"layers":4,"vacuum":15.0,"fix_layers":0}
 - adsorbate: {"op":"adsorbate","species":"N","site":"ontop","height":2.0}
 - fix_layers: {"op":"fix_layers","n_layers":2,"tol":0.1,"axes":"123"}
@@ -148,6 +149,7 @@ SYSTEM_PROMPT = """你是 VASP 前处理的"翻译器"。用户会用中文描�
 3) 切表面、加吸附质、固定层、ML 预弛豫属于高阶操作，能做就写，缺参数就放进 needs_human。
 4) 危险键（DFT+U、泛函、NELECT、磁序设置）一律放进 needs_human，不要写进 overrides。
 5) 中文里的百分比：拉伸 2% = strain 对角 0.02。
+6) "上面那层/顶层滑移 x"这类层间平移：用 shift_layer；用户没说清是哪层、位移多少时，宁可放进 needs_human，不要猜层号。
 """
 
 

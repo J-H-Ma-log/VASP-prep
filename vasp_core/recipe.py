@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python
+#!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """recipe.py —— 配方的定义、严格校验与执行顺序。
 
@@ -62,6 +62,7 @@ from .poscar import (
     op_vacuum,
     op_wrap,
 )
+from .layers import op_shift_layer
 
 # calc 名 → INCAR 预设名；不在这里的名字直接拒绝，避免"猜"
 CALC_TO_PRESET = {
@@ -88,6 +89,7 @@ OP_SPECS: dict[str, tuple[set[str], set[str]]] = {
     "fix_atoms": ({"indices"}, {"axes", "value"}),
     "reorder_species": ({"order"}, set()),
     "translate": ({"vector"}, {"mode"}),
+    "shift_layer": ({"layers", "shift"}, {"axis", "mode", "method", "tol"}),
     "wrap": (set(), set()),
 }
 
@@ -309,6 +311,11 @@ def apply_ops(st: Structure, ops: list[dict]) -> tuple[Structure, list[dict]]:
                 cur, detail = op_reorder_species(cur, item["order"])
             elif name == "translate":
                 cur, detail = op_translate(cur, item["vector"], mode=str(item.get("mode", "direct")))
+            elif name == "shift_layer":
+                # 只透传用户写了的可选参数，让算子自己决定默认值
+                # （tol 传了但 method=auto 时要报错，这个判断在算子内做）。
+                kw = {kk: item[kk] for kk in ("axis", "mode", "method", "tol") if kk in item}
+                cur, detail = op_shift_layer(cur, item["layers"], item["shift"], **kw)
             elif name == "wrap":
                 cur, detail = op_wrap(cur)
             elif name in EXT_OPS:

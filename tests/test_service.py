@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 import unittest
 import uuid
 from pathlib import Path
@@ -24,6 +25,11 @@ from vasp_core import service
 from vasp_core.errors import PrepError
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# 真实双层 MoS2 样本（层间平移测试用）。discover 会把 tests/ 放进 sys.path，
+# 这里再补一份是为了 `python -m unittest tests.test_service` 也能直接跑。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _fixtures import MOS2_POSCAR  # noqa: E402
 
 
 POSCAR_CU = """Cu fcc primitive
@@ -235,6 +241,71 @@ class TestDefaultOutput(unittest.TestCase):
         finally:
             shutil.rmtree(src, ignore_errors=True)
             shutil.rmtree(ROOT / "runs" / f"{src.name}_out", ignore_errors=True)
+
+
+class TestStructuredOps(Base):
+    """结构化 ops / 层间平移入口（v4.2.0）。
+
+    【为什么单独测】网页层间平移面板不走中文理解，直接构造 ops；
+        这里错一处，用户在面板上看到的就是"预览成功但层数不对"。
+    """
+
+    def _mos2_src(self, name: str = "mos2") -> Path:
+        src = self.tmp / name
+        src.mkdir()
+        (src / "POSCAR").write_text(MOS2_POSCAR, encoding="utf-8")
+        (src / "INCAR").write_text("SYSTEM = mos2\n", encoding="utf-8")
+        return src
+
+    def test_preview_ops_shift_layer(self):
+        job = service.preview_ops(
+            str(self._mos2_src()), str(self.out),
+            [{"op": "shift_layer", "layers": "top", "shift": [0.5, 0.0]}],
+            cfg=self.cfg)
+        self.assertTrue(job.summary["ok"])
+        self.assertEqual(len(job.summary["ops"]), 1)
+        self.assertIn("第 2 层", job.summary["ops"][0]["detail"])
+        # calc=none：纯结构编辑不套 INCAR 预设
+        self.assertEqual(job.recipe["calc"], "none")
+
+    def test_preview_ops_empty_rejected(self):
+        with self.assertRaises(PrepError):
+            service.preview_ops(str(self.src), str(self.out), [], cfg=self.cfg)
+
+    def test_preview_layer_convenience(self):
+        job = service.preview_layer(
+            str(self._mos2_src("mos2b")), str(self.out),
+            layers="top", shift=[0.5, 0.0], mode="direct", axis=2,
+            method="auto", tol=None, cfg=self.cfg)
+        self.assertTrue(job.summary["ok"])
+        op = job.recipe["structure"]["ops"][0]
+        self.assertEqual(op["op"], "shift_layer")
+        self.assertEqual(op["layers"], "top")
+        self.assertEqual(op["mode"], "direct")
+        self.assertNotIn("tol", op)   # tol=None 不写入配方
+
+    def test_preview_layer_cart(self):
+        job = service.preview_layer(
+            str(self._mos2_src("mos2c")), str(self.out),
+            layers=[2], shift=[1.5953, 0.0], mode="cart", axis=2,
+            method="auto", tol=None, cfg=self.cfg)
+        self.assertTrue(job.summary["ok"])
+        self.assertEqual(job.recipe["structure"]["ops"][0]["mode"], "cart")
+
+    def test_detect_source_layers(self):
+        info = service.detect_source_layers(str(self._mos2_src("mos2d")))
+        self.assertEqual(info["n_layers"], 2)
+        self.assertEqual(info["layers"][0]["formula"], "MoS2")
+        self.assertEqual(info["natoms"], 6)
+        self.assertTrue(info["source"].endswith("mos2d"))
+
+    def test_detect_source_layers_errors(self):
+        with self.assertRaises(PrepError):
+            service.detect_source_layers(str(self.tmp / "nope"))
+        empty = self.tmp / "empty2"
+        empty.mkdir()
+        with self.assertRaises(PrepError):
+            service.detect_source_layers(str(empty))
 
 
 if __name__ == "__main__":

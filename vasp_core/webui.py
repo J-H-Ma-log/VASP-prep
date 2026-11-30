@@ -35,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -48,6 +49,7 @@ from . import db as db_mod
 from . import llm as llm_mod
 from . import paths as paths_mod
 from . import service
+from . import __version__
 from .config import ROOT
 from .errors import PrepError
 
@@ -212,7 +214,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/4.3.0"
+    server_version = "vasp-prep/4.3.1"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -260,6 +262,7 @@ class Handler(BaseHTTPRequestHandler):
                              "reason": "已在 vasp-prep.toml 里禁用模型（llm.enabled=false）"}
                 return self._json(200, {
                     "ok": True,
+                    "version": __version__,
                     "config": config_mod.as_dict(CFG),
                     "model": model,
                     # 运行信息：排查"写不进去/连错服务"时，先看这里是谁在跑
@@ -373,7 +376,8 @@ class Handler(BaseHTTPRequestHandler):
                         tol=(float(tol_raw) if tol_raw else None))
                 table["ok"] = True
                 return self._json(200, table)
-            return self._json(404, {"ok": False, "error": "没有这个路径"})
+            return self._json(404, {"ok": False,
+                                    "error": f"没有这个路径：GET {path}"})
         except PrepError as exc:
             # 用户输入/路径问题：400，并保持 JSON 形状；别让它变成 500 吓人一跳
             return self._json(400, {"ok": False, "error": str(exc)})
@@ -525,27 +529,74 @@ class Handler(BaseHTTPRequestHandler):
                 out = job.to_dict()
                 out["written"] = True
                 return self._json(200, {"ok": True, "job": out})
-            return self._json(404, {"ok": False, "error": "没有这个接口"})
+            # 带方法和路径：旧进程 + 新网页（网页每次从磁盘读、Python 路由只在
+            # 启动时加载）时，用户能一眼看出"这个接口服务端不认识"，而不是
+            # 只看到一句没头没脑的"没有这个接口"。
+            hint = "（网页是新版本时报这个错，说明 webui 进程还在跑旧代码，关闭后重新启动即可）" \
+                if path.startswith("/api/") else ""
+            return self._json(404, {"ok": False,
+                                    "error": f"没有这个接口：POST {path}{hint}"})
         except PrepError as exc:
             return self._json(400, {"ok": False, "error": str(exc)})
         except Exception as exc:
             return self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
 
+class _Server(ThreadingHTTPServer):
+    """不允许两个进程同时绑同一个端口。
+
+    http.server 默认 allow_reuse_address=True：Windows 上两个 webui 进程能
+    同时监听 127.0.0.1:8765，连接随机落到其中一个——表现就是"网页有时能
+    预览、有时报没有这个接口 / 页头版本是空的"。关掉复用后第二次绑定会
+    直接失败，启动流程才可能给出"端口被占用"这种明确提示。
+    """
+
+    allow_reuse_address = False
+    daemon_threads = True
+
+
+def _existing_webui(host: str, port: int) -> dict | None:
+    """探测端口上是否已经有一个 vasp-prep webui，返回它的 /api/status。
+
+    启动前先问一句，避免"再双击一次"悄悄变成两个监听者；拿不到我们的
+    JSON 就当作是别的程序占着端口，交给绑定失败去处理。
+    """
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/api/status", timeout=0.8) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("ok") else None
+
+
 def main(argv: list[str] | None = None) -> int:
     host, port = CFG.ui.host, CFG.ui.port
+    running = _existing_webui(host, port)
+    if running is not None:
+        rt = running.get("runtime") or {}
+        print("=" * 60)
+        print(f"[提示] {host}:{port} 上已经有一个 webui 在运行：")
+        print(f"       PID {rt.get('pid')}   版本 {running.get('version') or '未知（旧版本）'}")
+        print("       直接刷新原来那个网页即可；要重启请先关掉它的命令行窗口。")
+        print("       两个同时开着会出现“新旧混跑”：网页有时正常、有时报没有这个接口。")
+        print("=" * 60)
+        return 3
     # 端口被占就往后找 5 个，别让"上次没关干净"卡住今天的工作
     srv = None
     for p in range(port, port + 6):
         try:
-            srv = ThreadingHTTPServer((host, p), Handler)
+            srv = _Server((host, p), Handler)
             port = p
             break
-        except OSError:
+        except OSError as exc:
+            if p == CFG.ui.port:
+                print(f"[提示] {host}:{p} 绑定失败（{exc}），改用后面的端口……")
             continue
     if srv is None:
         print(f"[错误] {host}:{CFG.ui.port}~{CFG.ui.port + 5} 都被占用，请关掉占用程序或改 vasp-prep.toml 的 port")
         return 2
+    if port != CFG.ui.port:
+        print(f"[提示] 端口 {CFG.ui.port} 被占用，本次改用 {port}；请用下面打印的地址，别再用旧书签。")
 
     url = f"http://{host}:{port}/"
     mode = runtime_mode()

@@ -239,10 +239,73 @@ def call_model(*, base_url: str, api_key: str | None, model: str,
 
     if not isinstance(data, dict) or not isinstance(data.get("choices"), list) or not data["choices"]:
         raise AgentError(f"模型响应缺少 choices：{_preview(str(data), 300)}", exit_code=EXIT_MODEL)
-    message = data["choices"][0].get("message")
+    choice = data["choices"][0]
+    message = choice.get("message")
     if not isinstance(message, dict):
         raise AgentError("模型响应缺少 choices[0].message", exit_code=EXIT_MODEL)
+    # 诊断信息（finish_reason 与思考字段）：本地思考模型（如 Ollama 的
+    # qwen3 系）会把输出放进非标准的 reasoning 字段、content 留空——
+    # 空响应报错时要用它区分"模型没说话"和"话在思考字段里"。
+    message = dict(message)
+    message["_finish_reason"] = choice.get("finish_reason")
+    reasoning = message.get("reasoning") or message.get("reasoning_content")
+    if reasoning:
+        message["_reasoning"] = str(reasoning)
     return message
+
+
+# 单条工具结果回放给模型的最大字符数：本地小模型上下文窗口小
+# （Ollama 默认常见 4096），超长结果会被静默截断甚至挤掉系统提示。
+_RESULT_MAX_CHARS = 6000
+# 上下文总字符超过这个值就发一条 WARN（约 7.5k token）。
+_CTX_WARN_CHARS = 30000
+
+
+def _replayable(message: dict) -> dict:
+    """只保留回放需要的标准字段：剥掉 _ 前缀诊断键与非标准扩展（reasoning）。
+
+    为什么：把 reasoning/诊断键原样回放给端点，部分严格网关会当非法字段拒绝；
+    标准 OpenAI 协议里 assistant 消息只需要 role/content/tool_calls。
+    """
+    out = {"role": message.get("role", "assistant"),
+           "content": message.get("content") or ""}
+    if message.get("tool_calls"):
+        out["tool_calls"] = message["tool_calls"]
+    return out
+
+
+def _cap_result_json(result_json: str) -> str:
+    """工具结果超长时截中间，保头尾；中间缺口明确标注，不伪造完整性。"""
+    if len(result_json) <= _RESULT_MAX_CHARS:
+        return result_json
+    head, tail = 3600, 1800
+    cut = len(result_json) - head - tail
+    return (result_json[:head]
+            + f"...[工具结果过长，已省略中间 {cut} 字符]..."
+            + result_json[-tail:])
+
+
+def _ctx_chars(messages: list[dict]) -> int:
+    """粗估上下文体量（只算 content；tool_calls 参数一般不大）。"""
+    return sum(len(str(m.get("content") or "")) for m in messages)
+
+
+def _empty_diagnosis(base_url: str, messages: list[dict],
+                     finish_reason: str | None, reasoning: str | None,
+                     turn: int) -> str:
+    """连续空响应停止时的完整诊断，帮用户自己定位 Ollama 侧问题。"""
+    parts = [f"模型连续 3 次返回空响应（第 {turn} 轮请求，"
+             f"n_messages={len(messages)}，约 {_ctx_chars(messages)} 字符）"]
+    if finish_reason:
+        parts.append(f"finish_reason={finish_reason}（length=输出长度被截断）")
+    if reasoning:
+        parts.append(f"思考字段 reasoning 非空（前 120 字：{reasoning[:120]}）——"
+                     "思考模型把输出放在了 reasoning 里、content 为空")
+    if "11434" in base_url or "ollama" in base_url.lower():
+        parts.append("Ollama 提示：默认上下文窗口小，多轮工具结果容易被截断——"
+                     "设 OLLAMA_CONTEXT_LENGTH=16384 重启 Ollama，或减少一次性读入的"
+                     "结构/文件数量；qwen3 系思考模型也可换非思考变体")
+    return "；".join(parts)
 
 
 def _tool_error(name: str, code: str, message: str) -> dict:
@@ -311,6 +374,8 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
        "result": ..., "error": ...}
       {"event": "final", "text": ...}                        # 收尾
     失败抛 AgentError。cancel_check 是无参函数，返回 True 表示用户要求停止。
+    容错：模型空响应先提醒重试（连续 3 次带完整诊断停止）；单条工具结果
+    超过 6000 字符截中间保留头尾；上下文总量超过 30000 字符发 WARN。
     """
     if not 1 <= max_turns <= 50:
         raise AgentError("max_turns 必须在 1–50 之间")
@@ -321,6 +386,8 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
     tool_specs = tool_specs_openai()
     mode = "tools"
     json_failures = 0
+    empty_strikes = 0
+    ctx_warned = False
 
     def _stopped() -> bool:
         try:
@@ -360,18 +427,30 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
 
         content = message.get("content") or ""
         tool_calls = message.get("tool_calls") or []
+        finish_reason = message.get("_finish_reason")
+        reasoning = message.get("_reasoning")
+        if content.strip() or tool_calls:
+            empty_strikes = 0
         call_briefs = [{"id": tc.get("id"),
                         "name": (tc.get("function") or {}).get("name"),
                         "arguments": (tc.get("function") or {}).get("arguments")}
                        for tc in tool_calls]
         if trace:
             trace.log("response", turn=turn, content=content,
+                      finish_reason=finish_reason, has_reasoning=bool(reasoning),
                       tool_calls=[{"id": b["id"], "name": b["name"],
                                    "arguments": b["arguments"]} for b in call_briefs])
         print(f"[run {run_label}][turn {turn}] <- 模型"
               f"（content={_preview(content, 120)!r}, tool_calls={len(tool_calls)}）", flush=True)
         yield {"event": "model_text", "turn": turn, "text": content,
                "tool_calls": call_briefs}
+
+        if not ctx_warned and _ctx_chars(messages) > _CTX_WARN_CHARS:
+            ctx_warned = True
+            yield {"event": "notice", "turn": turn, "level": "warn",
+                   "message": f"上下文已超过 {_CTX_WARN_CHARS} 字符，本地小模型可能因"
+                              "窗口不足截断输入（Ollama 可设 OLLAMA_CONTEXT_LENGTH=16384 "
+                              "重启生效；或减少一次性读入的文件/结构数量）"}
 
         pending: list[tuple[str, str, Any]] = []
         if tool_calls:
@@ -380,13 +459,27 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
                 pending.append((call.get("id") or f"call_{turn}_{len(messages)}",
                                 function.get("name") or "",
                                 function.get("arguments")))
+        elif not content.strip():
+            # 空响应（本地小模型/思考模型常见）：先温和提醒重试，
+            # 连续 3 次再带完整诊断停止，不直接炸掉整个会话。
+            empty_strikes += 1
+            if empty_strikes > 2:
+                raise AgentError(_empty_diagnosis(base_url, messages,
+                                                  finish_reason, reasoning, turn),
+                                 exit_code=EXIT_MODEL)
+            hint = ("你的上一条回复是空的。请直接调用一个工具，或用一段话给出最终答复；"
+                    "不要输出空内容。")
+            if mode == "json":
+                hint += ' 只输出 {"action": …, "args": …} 或 {"final": …}。'
+            messages.append({"role": "user", "content": hint})
+            yield {"event": "notice", "turn": turn, "level": "warn",
+                   "message": f"模型返回空响应（第 {empty_strikes} 次），已提醒重试"
+                              "（连续 3 次将停止并给出诊断）"}
+            continue
         else:
             action = _extract_action(content)
             if mode == "tools" and action is None:
                 # tools 模式下的普通最终答复
-                if not content.strip():
-                    raise AgentError("模型既没有调用工具也没有给出答复（空响应）",
-                                     exit_code=EXIT_MODEL)
                 yield {"event": "final", "text": content}
                 return
             if action is None or ("action" not in action and "final" not in action):
@@ -395,7 +488,7 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
                     raise AgentError("模型连续 2 次没有输出合法的动作 JSON，已停止"
                                      "（换支持工具调用的模型，或检查端点日志）",
                                      exit_code=EXIT_MODEL)
-                messages.append(message)
+                messages.append(_replayable(message))
                 messages.append({"role": "user",
                                  "content": "你的上一条输出不是合法的动作 JSON。"
                                             "只输出 {\"action\": …, \"args\": …} 或 "
@@ -413,8 +506,9 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
             pending.append((f"json_{turn}", str(action.get("action") or ""),
                             action.get("args")))
 
-        # 必须原样回放：tool 消息要用这里的 id 对应；不要重建字段。
-        messages.append(message)
+        # 回放时剥掉诊断键与非标准字段（reasoning 等），只留 role/content/tool_calls；
+        # tool 消息要用这里的 id 对应，不要重建字段。
+        messages.append(_replayable(message))
 
         for call_id, name, raw_args in pending:
             if _stopped():
@@ -457,7 +551,7 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
                       f"{'ok' if ok else 'rejected:' + str((result.get('error') or {}).get('code'))}",
                       flush=True)
 
-            result_json = json.dumps(result, ensure_ascii=False)
+            result_json = _cap_result_json(json.dumps(result, ensure_ascii=False))
             if mode == "tools" and any(b["id"] == call_id for b in call_briefs):
                 messages.append({"role": "tool", "tool_call_id": call_id,
                                  "content": result_json})

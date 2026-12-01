@@ -561,7 +561,7 @@ key 只用于请求头，不会写进 `SOURCE.json`。
   author  = {Ma, Junhao},
   title   = {vasp-prep: 自然语言驱动的 VASP 前处理工具},
   year    = {2026},
-  version = {4.6.0},
+  version = {4.7.0},
   url     = {https://github.com/J-H-Ma-log/vasp-prep},
   note    = {MIT License}
 }
@@ -801,3 +801,26 @@ top_k = 3
 接口：`GET /api/memory/stats`、`GET /api/memory/list?query=&kind=&k=&limit=`、
 `POST /api/memory/index`。安全边界不变：本页纯只读 + 索引写入记忆库，
 不碰 runs/ 与源目录里的任何文件。
+
+## 22. 设置页（v4.7.0，云端模型与双模型同屏）
+
+顶部页签新增 **设置**：v4.5.0 起本工具就是**双模型并行**——`[llm]` 的
+对话模型（调工具、改文件）与 `[memory]` 的 embedding 模型（查历史算例）
+互相独立、各走各的端点；这一版把两边的配置都搬上网页，云端模型不用再
+手改 toml 重启。
+
+- **对话模型卡**：内置四预设——本地 Ollama / DeepSeek / SiliconFlow /
+  OpenAI，也支持保存任意 OpenAI 兼容端点为自定义配置（名字 + 地址 +
+  模型 + API key）。「测试连接」用表单里的参数临时探活（不动配置）；
+  「应用」写入 `[llm]` 并立即探活——运行中的智能体会话不受影响（它在
+  启动时已捕获自己的配置），只对新会话生效。API key 存在本机
+  `vasp-prep.local.toml`（gitignore 内），页面绝不回显。
+- **记忆模型卡**：backend（ollama / siliconflow / off）+ 模型 + 地址 +
+  key + 远程知情确认。「测试」返回向量维度与延迟；「应用」重建记忆库
+  连接并刷新页头徽章。bge-m3 两边同维（1024），本地↔云端切换不需要
+  重建库。
+- **页头双徽章**：`modelBadge`（对话模型在线状态）+ `memoryBadge`
+  （记忆库状态），双模型健康一屏看完。
+
+隐私边界不变：`[llm] privacy=strict` 时智能体工具结果仍只给摘要；
+选云端对话模型 = 你知情文本会出网（与手改 toml 等价，不再多弹确认）。

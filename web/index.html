@@ -30,7 +30,7 @@
   main { display: block; padding: 14px; }
   #page-single, #page-layer, #page-rotate, #page-agent { display: grid; grid-template-columns: 400px minmax(0, 1fr);
       gap: 14px; align-items: start; }
-  #page-batch, #page-db, #page-history { display: grid; grid-template-columns: minmax(0, 1fr);
+  #page-batch, #page-db, #page-history, #page-settings { display: grid; grid-template-columns: minmax(0, 1fr);
       gap: 14px; align-items: start; }
   @media (max-width: 900px) {
     #page-single, #page-batch, #page-db, #page-layer, #page-rotate { grid-template-columns: 1fr; }
@@ -114,6 +114,7 @@
   <h1>VASP 前处理</h1>
   <span id="versionBadge" class="badge" title="服务端版本（webui 进程里的代码版本；与网页文件无关）">v?（未连接）</span>
   <span id="modelBadge" class="badge">正在检测模型…</span>
+  <span id="memoryBadge" class="badge" title="记忆层（embedding）状态：双模型架构里专职"查历史"的那个">记忆库…</span>
   <select id="modelSelect" title="切换模型（写入 vasp-prep.local.toml，重启仍生效）；智能体页签用这里选的模型">
     <option value="">…</option>
   </select>
@@ -132,6 +133,7 @@
   <button data-page="rotate">层间旋转</button>
   <button data-page="agent">智能体</button>
   <button data-page="history">历史算例</button>
+  <button data-page="settings">设置</button>
 </nav>
 <div class="openbar">
   <button data-open="runs">查看 runs</button>
@@ -614,6 +616,93 @@
     <div id="histResults"><div class="meta">加载中…</div></div>
   </section>
 </div><!-- /page-history -->
+
+<div id="page-settings" hidden>
+  <section class="card">
+    <h2>设置 · 对话模型（调用工具的那个）</h2>
+
+    <label>端点（预设或你保存过的自定义配置）</label>
+    <select id="llmEndpoint"></select>
+
+    <div class="row" style="align-items:flex-end">
+      <div style="flex:2 1 240px">
+        <label>端点地址（OpenAI 兼容 /v1）</label>
+        <input id="llmBaseUrl" type="text" placeholder="http://127.0.0.1:11434/v1">
+      </div>
+      <div>
+        <label>模型名</label>
+        <input id="llmModel" type="text" placeholder="qwen3.5:4b / deepseek-chat / …">
+      </div>
+      <div>
+        <label>API key（云端必填；本地留空）</label>
+        <input id="llmApiKey" type="password" placeholder="不回显；本地端点不用填">
+      </div>
+    </div>
+
+    <div class="row" style="align-items:flex-end">
+      <div>
+        <label>&nbsp;</label>
+        <button id="btnLlmTest" type="button">测试连接</button>
+        <button id="btnLlmApply" type="button">应用</button>
+        <button id="btnLlmSaveProfile" type="button">存为自定义端点</button>
+      </div>
+    </div>
+
+    <div class="hint">对话模型负责"读结构、调工具、改文件"。云端与本地切换后，
+    <strong>正在运行的智能体会话不受影响</strong>（它在开始时已记住自己的端点），
+    只对新会话生效。隐私策略保持 <code>strict</code>：即使云端也只发结构摘要，不发完整坐标。</div>
+
+    <div class="meta" id="llmCurrentLine"></div>
+    <div class="meta" id="llmStatusLine"></div>
+  </section>
+
+  <section class="card">
+    <h2>设置 · 记忆模型（查历史 embedding 的那个）</h2>
+
+    <div class="row" style="align-items:flex-end">
+      <div>
+        <label>后端</label>
+        <select id="memBackend">
+          <option value="ollama" selected>ollama（本地）</option>
+          <option value="siliconflow">siliconflow（云端）</option>
+          <option value="off">off（关闭记忆层）</option>
+        </select>
+      </div>
+      <div>
+        <label>embedding 模型</label>
+        <input id="memModel" type="text" placeholder="bge-m3（两边同为 1024 维）">
+      </div>
+      <div>
+        <label>API key（云端必填；本地留空）</label>
+        <input id="memApiKey" type="password" placeholder="不回显">
+      </div>
+      <div>
+        <label>地址（留空 = 按后端推断）</label>
+        <input id="memBaseUrl" type="text" placeholder="http://127.0.0.1:11434/v1">
+      </div>
+      <div>
+        <label>&nbsp;</label>
+        <label style="font-weight:normal"><input id="memConfirmRemote" type="checkbox"> 允许云端（确认知情）</label>
+      </div>
+    </div>
+
+    <div class="row" style="align-items:flex-end">
+      <div>
+        <label>&nbsp;</label>
+        <button id="btnMemTest" type="button">测试连接</button>
+        <button id="btnMemApply" type="button">应用</button>
+      </div>
+    </div>
+
+    <div class="hint">这是"双模型并行"里专职查历史的那个：与对话模型互相独立，
+    换对话模型不影响记忆库。云端 embedding 会把<em>文本摘要</em>（不是结构文件）
+    发给服务商，所以远程端点必须勾选"允许云端"。切换后历史算例页与智能体的
+    search_history 立即用新端点。</div>
+
+    <div class="meta" id="memStatsLine"></div>
+    <div class="meta" id="memStatusLine"></div>
+  </section>
+</div><!-- /page-settings -->
 </main>
 
 <script>
@@ -669,6 +758,21 @@ async function refreshStatus() {
         mb.title = "输出仍固定写到 runs\\，但程序有完整权限，便于后续扩展。";
       }
     }
+    // 记忆层徽章（v4.7.0 双模型架构的第二个状态）：失败静默，别拖垮主状态
+    try {
+      const ms = await api("/api/memory/stats");
+      const msb = $("memoryBadge");
+      const msd = ms.stats || {};
+      if (msd.enabled) {
+        msb.className = "badge on";
+        msb.textContent = "记忆：" + (msd.model || "?") + "（" + msd.total + " 条）";
+        msb.title = "记忆层（embedding）在线：" + msd.path;
+      } else {
+        msb.className = "badge off";
+        msb.textContent = "记忆库未启用";
+        msb.title = "设置页里可开启（[memory] backend / 端点）";
+      }
+    } catch (_) { /* 状态行有更详细的错误信息，徽章保持原样 */ }
   } catch (e) {
     $("modelBadge").className = "badge off";
     $("modelBadge").textContent = "模型状态未知：" + e.message;
@@ -850,7 +954,9 @@ document.querySelectorAll("#pageTabs button").forEach((btn) => {
     $("page-rotate").hidden = page !== "rotate";
     $("page-agent").hidden = page !== "agent";
     $("page-history").hidden = page !== "history";
+    $("page-settings").hidden = page !== "settings";
     if (page === "history") histRefresh();
+    if (page === "settings") settingsLoad();
   };
 });
 
@@ -1957,6 +2063,177 @@ $("btnHistIndex").onclick = async () => {
   } catch (e) {
     $("histStatusLine").textContent = "";
     showError("重建索引失败：\n" + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+// ---- 设置页（v4.7.0：双模型同屏管理——对话模型 + 记忆模型） ----
+
+function fillEndpointSelect(endpoints) {
+  const sel = $("llmEndpoint");
+  sel.innerHTML = "";
+  for (const ep of endpoints) {
+    const opt = document.createElement("option");
+    opt.value = ep.name;
+    opt.textContent = `${ep.label}（${ep.builtin ? "预设" : "自定义"}）`;
+    opt.dataset.baseUrl = ep.base_url || "";
+    opt.dataset.model = ep.model || "";
+    opt.dataset.apiKeySet = ep.api_key_set ? "1" : "";
+    sel.append(opt);
+  }
+  endpointPrefill();
+}
+
+function endpointPrefill() {
+  const opt = $("llmEndpoint").selectedOptions[0];
+  if (!opt) return;
+  $("llmBaseUrl").value = opt.dataset.baseUrl || "";
+  $("llmModel").value = opt.dataset.model || "";
+  if (opt.dataset.apiKeySet) {
+    $("llmApiKey").placeholder = "该配置已存 key（不回显），重填可覆盖";
+  } else {
+    $("llmApiKey").value = "";
+    $("llmApiKey").placeholder = "不回显；本地端点不用填";
+  }
+}
+
+function renderMemStats(st) {
+  const s = st || {};
+  if (!s.enabled) {
+    $("memStatsLine").textContent = "记忆库未启用（backend=off 或端点不可用）";
+    return;
+  }
+  $("memStatsLine").textContent = `库：${s.total} 条 · 模型 ${s.model} · ${s.path}`;
+}
+
+async function settingsLoad() {
+  try {
+    const d = await api("/api/llm/endpoints");
+    fillEndpointSelect(d.endpoints || []);
+    const cur = d.current || {};
+    $("llmCurrentLine").textContent =
+      `当前生效：${cur.base_url || "?"} · ${cur.model || "?"} · 隐私 ${cur.privacy || "?"}`;
+  } catch (e) {
+    $("llmCurrentLine").textContent = "读取端点列表失败：" + e.message;
+  }
+  try {
+    const m = await api("/api/memory/config");
+    const mem = m.memory || {};
+    $("memBackend").value = mem.backend || "ollama";
+    $("memModel").value = mem.model || "";
+    $("memBaseUrl").value = mem.base_url || "";
+    $("memConfirmRemote").checked = !!mem.confirm_remote;
+    renderMemStats(m.stats);
+    $("memStatusLine").textContent = "";
+  } catch (e) {
+    $("memStatsLine").textContent = "读取记忆层配置失败：" + e.message;
+  }
+}
+
+$("llmEndpoint").onchange = endpointPrefill;
+
+$("btnLlmTest").onclick = async () => {
+  const btn = $("btnLlmTest");
+  btn.disabled = true;
+  $("llmStatusLine").textContent = "正在探测端点…";
+  try {
+    const d = await api("/api/llm/test", {method: "POST", body: JSON.stringify({
+      base_url: $("llmBaseUrl").value.trim(),
+      model: $("llmModel").value.trim(),
+      api_key: $("llmApiKey").value.trim(),
+    })});
+    $("llmStatusLine").textContent = d.available
+      ? `连接成功：模型 ${d.model || $("llmModel").value.trim()} 在线（${d.elapsed_ms} ms）`
+      : `连接失败：${d.reason}`;
+  } catch (e) {
+    $("llmStatusLine").textContent = "测试失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$("btnLlmApply").onclick = async () => {
+  const btn = $("btnLlmApply");
+  btn.disabled = true;
+  $("llmStatusLine").textContent = "正在应用…";
+  try {
+    const d = await api("/api/llm/endpoint", {method: "POST",
+      body: JSON.stringify({name: $("llmEndpoint").value})});
+    $("llmStatusLine").textContent =
+      `已应用「${d.applied}」：${d.base_url} · ${d.model}` +
+      (d.probe.available ? "（端点在线）" : `（注意：端点此刻不在线——${d.probe.reason}）`);
+    settingsLoad();
+    refreshStatus();
+  } catch (e) {
+    $("llmStatusLine").textContent = "应用失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$("btnLlmSaveProfile").onclick = async () => {
+  const btn = $("btnLlmSaveProfile");
+  btn.disabled = true;
+  const name = $("llmEndpoint").value.trim();
+  $("llmStatusLine").textContent = "正在保存…";
+  try {
+    const d = await api("/api/llm/profile/save", {method: "POST", body: JSON.stringify({
+      name,
+      base_url: $("llmBaseUrl").value.trim(),
+      model: $("llmModel").value.trim(),
+      api_key: $("llmApiKey").value.trim(),
+    })});
+    $("llmStatusLine").textContent = `已保存自定义端点「${d.name}」（只存本机 local.toml）。`;
+    fillEndpointSelect(d.endpoints || []);
+    $("llmEndpoint").value = name;
+    endpointPrefill();
+  } catch (e) {
+    $("llmStatusLine").textContent = "保存失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$("btnMemTest").onclick = async () => {
+  const btn = $("btnMemTest");
+  btn.disabled = true;
+  $("memStatusLine").textContent = "正在向量化测试文本（首次加载模型可能要几秒）…";
+  try {
+    const d = await api("/api/memory/test", {method: "POST", body: JSON.stringify({
+      backend: $("memBackend").value,
+      model: $("memModel").value.trim(),
+      base_url: $("memBaseUrl").value.trim(),
+      api_key: $("memApiKey").value.trim(),
+      confirm_remote: $("memConfirmRemote").checked,
+    })});
+    $("memStatusLine").textContent =
+      `连接成功：${d.model} 输出 ${d.dims} 维向量（${d.latency_ms} ms）`;
+  } catch (e) {
+    $("memStatusLine").textContent = "测试失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$("btnMemApply").onclick = async () => {
+  const btn = $("btnMemApply");
+  btn.disabled = true;
+  $("memStatusLine").textContent = "正在应用…";
+  try {
+    const d = await api("/api/memory/config", {method: "POST", body: JSON.stringify({
+      backend: $("memBackend").value,
+      model: $("memModel").value.trim(),
+      base_url: $("memBaseUrl").value.trim(),
+      api_key: $("memApiKey").value.trim(),
+      confirm_remote: $("memConfirmRemote").checked,
+    })});
+    renderMemStats(d.stats);
+    $("memStatusLine").textContent = "已应用（写入 local.toml，重启仍生效）；历史算例页与智能体检索已切换到新端点。";
+    refreshStatus();
+    if (typeof histRefresh === "function") histRefresh();
+  } catch (e) {
+    $("memStatusLine").textContent = "应用失败：" + e.message;
   } finally {
     btn.disabled = false;
   }

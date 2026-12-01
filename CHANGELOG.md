@@ -1,8 +1,55 @@
-# 版本历史（v1 → v4.6.0）
+# 版本历史（v1 → v4.7.0）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v4.7.0 — 设置页：云端模型与双模型同屏（2026-12-01）
+
+**背景**：双模型并行架构 v4.5.0 就已存在（`[llm]` 对话模型与 `[memory]`
+embedding 模型零耦合），但云端对话模型要手改 toml 重启，`[memory]` 没有
+网页入口，两个模型的健康状态也不同屏。
+
+**新增**
+
+- 网页第 8 个页签 **设置**（`#page-settings`，单列）：对话模型卡 +
+  记忆模型卡同屏；页头新增 `memoryBadge` 徽章（refreshStatus 顺带刷新，
+  与 modelBadge 并列——双模型健康一屏看完）。
+- `config.py`：`LLM_PRESETS` 四预设（ollama-local/deepseek/siliconflow/
+  openai）；`Config.llm_profiles`（`[llm.profiles.<名字>]` 嵌套表，
+  tomllib 3.11+ 真解析，旧 Python 优雅退化为空）；通用
+  `_set_section_key(section, updates)`（单键替换/插入/追加，段内顺序
+  保持）；`save_local_llm_endpoint` / `save_local_llm_profile`（名字限
+  `[A-Za-z0-9_-]{1,40}`，防点号写歪嵌套；整块替换同名 profile）/
+  `save_local_memory_config`（backend 白名单 + confirm_remote TOML 布尔）。
+- `webui.py` 7 条路由：`GET /api/llm/endpoints`（预设+自定义合并，
+  `_merged_llm_profiles`：同名 profile 只覆盖连接参数、label/builtin
+  保持预设；key 永不回显，只有 api_key_set 布尔）、`POST /api/llm/test`
+  （表单参数临时探活不动配置）、`POST /api/llm/endpoint`（应用端点：
+  落盘 + 内存 CFG.llm 生效 + probe；运行中会话已捕获自己的配置不受
+  影响）、`POST /api/llm/profile/save`、`GET|POST /api/memory/config`
+  （应用后重建记忆库单例——`open_store(use_cache=False)`：缓存按路径
+  不按配置，不关缓存会拿回旧端点的库）、`POST /api/memory/test`
+  （resolve_endpoint 隐私门 + probe 返回 dims/延迟）。
+- `web/index.html`：设置页两卡（端点下拉预填、测试/应用/存自定义、
+  记忆层 backend/模型/key/confirm_remote/测试/应用）；应用记忆配置后
+  自动刷新历史算例页。
+
+**修复**
+
+- `/api/llm/test` 初版把 LlmConfig 直接传给 `llm.probe`——probe 读
+  `cfg.llm.*` 需要完整 Config，AttributeError → 500；包一层
+  `Config(llm=...)` 修复。
+
+**验证**
+
+- `test_webui` 增 `TestSettings` 9 项（端点列表形状、离线测试、参数
+  校验、应用+持久化（probe 打桩不打外网）、未知端点、profile 保存合并
+  与 key 绝不回显、memory 配置读取与应用 off、非法 backend、记忆测试
+  离线与远程未确认）——`LOCAL_CONFIG_FILE` 指进测试 tmp，CFG 全字段
+  addCleanup 还原，绝不写仓库配置、绝不污染真实记忆库。
+- 全量 402+ 项无新增失败（基线仅剩 test_db 3 项：本机已配 MP key）。
+- 版本四处同步 4.7.0；README §22、docs/网页使用.md §15、CHANGELOG 本节。
 
 ## v4.6.0 — 历史算例页：记忆库搬上网页（2026-12-01）
 

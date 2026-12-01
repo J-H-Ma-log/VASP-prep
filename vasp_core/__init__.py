@@ -17,7 +17,7 @@
     python -m vasp_core.prep recipe.json --write
 """
 
-__version__ = "4.6.0"
+__version__ = "4.7.0"
 
 from .errors import (  # noqa: F401
     FileConflict,

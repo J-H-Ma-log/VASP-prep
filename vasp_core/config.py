@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -107,6 +108,25 @@ class LlmConfig:
     privacy: str = "strict"
 
 
+# v4.7.0 内置端点预设（设置页用）：任意 OpenAI 兼容 /v1/chat/completions 都能接。
+# local.toml 的 [llm.profiles.<名字>] 同名条目只覆盖连接参数（base_url/model/
+# api_key），label/builtin 来自这里——所以预设列表永远有这四个兜底。
+LLM_PRESETS: dict[str, dict] = {
+    "ollama-local": {"label": "本地 Ollama",
+                     "base_url": "http://127.0.0.1:11434/v1",
+                     "model": "qwen3.5:4b"},
+    "deepseek": {"label": "DeepSeek（云端）",
+                 "base_url": "https://api.deepseek.com/v1",
+                 "model": "deepseek-chat"},
+    "siliconflow": {"label": "SiliconFlow 硅基流动（云端）",
+                    "base_url": "https://api.siliconflow.cn/v1",
+                    "model": "deepseek-ai/DeepSeek-V3"},
+    "openai": {"label": "OpenAI（云端）",
+               "base_url": "https://api.openai.com/v1",
+               "model": "gpt-4o-mini"},
+}
+
+
 @dataclass
 class UiConfig:
     host: str = "127.0.0.1"  # 只监听本机，局域网里别人访问不到
@@ -166,6 +186,10 @@ class Config:
     db: DbConfig = field(default_factory=DbConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    # v4.7.0：用户自定义的对话端点配置（设置页保存的），键=名字（如 "my-deepseek"），
+    # 值={"label","base_url","model","api_key"}；与内置 LLM_PRESETS 合并展示。
+    # 只存这里，加载时整块进 cfg.llm_profiles；"应用"动作才真正改 [llm]。
+    llm_profiles: dict = field(default_factory=dict)
     root: Path = ROOT
     source_file: Path | None = None  # 实际读到的配置文件（None=全用默认）
 
@@ -245,6 +269,19 @@ def _apply_data(cfg: Config, data: dict) -> None:
     cfg.llm.api_key = str(ll.get("api_key", cfg.llm.api_key))
     cfg.llm.timeout = int(ll.get("timeout", cfg.llm.timeout))
     cfg.llm.privacy = str(ll.get("privacy", cfg.llm.privacy))
+    # v4.7.0：[llm.profiles.<名字>] 嵌套表（自定义端点设置页保存用）。
+    # tomllib 在 Python 3.11+ 解析嵌套表没问题；3.9/3.10 的兜底解析器
+    # 认不出嵌套表（返回空 dict）——设置页会优雅退化成只有预设。
+    profiles = data.get("llm", {}).get("profiles", {})
+    if isinstance(profiles, dict):
+        for name, prof in profiles.items():
+            if isinstance(prof, dict):
+                cfg.llm_profiles[str(name)] = {
+                    "label": str(prof.get("label", name)),
+                    "base_url": str(prof.get("base_url", "")).rstrip("/"),
+                    "model": str(prof.get("model", "")),
+                    "api_key": str(prof.get("api_key", "")),
+                }
 
     ui = data.get("ui", {})
     cfg.ui.host = str(ui.get("host", cfg.ui.host))
@@ -374,6 +411,177 @@ def save_local_llm_model(model: str) -> Path:
         lines.append(new_line)
     LOCAL_CONFIG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return LOCAL_CONFIG_FILE
+
+
+def _set_section_key(section: str, updates: dict[str, str | None]) -> Path:
+    """在 local.toml 的 [section] 段里替换/追加若干键（v4.7.0 通用化）。
+
+    【套路】沿用 save_local_db_key：只动指定键行，文件其它行与注释原样保留。
+    值为 None 的键跳过不动（"只改模型名，不动地址"这类局部更新用）。
+    section 必须是简单的段名（[llm] / [memory]），不接受嵌套表头。
+    """
+    if not section or not section.isalnum() and "_" not in section:
+        raise ValueError(f"非法段名：{section!r}")
+    updates = {k: v for k, v in updates.items() if v is not None}
+    if not updates:
+        raise ValueError("没有要写的键")
+    for key, value in updates.items():
+        if not key or any(c.isspace() for c in key) or "=" in key:
+            raise ValueError(f"非法键名：{key!r}")
+        if "\n" in value or "\r" in value:
+            raise ValueError(f"{key} 的值不能含换行")
+    if LOCAL_CONFIG_FILE.exists():
+        lines = LOCAL_CONFIG_FILE.read_text(encoding="utf-8").splitlines()
+    else:
+        lines = []
+    in_section = False
+    section_start = -1
+    key_lines: dict[str, int] = {}
+    insert_at = -1  # 段内"最后一个键行"之后
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_section = (s == f"[{section}]")
+            if in_section:
+                section_start = i
+                insert_at = -1
+                key_lines = {}
+            continue
+        if not in_section or not s or s.startswith("#"):
+            continue
+        insert_at = i + 1
+        key_lines[s.split("=")[0].strip()] = i
+    for key, value in updates.items():
+        new_line = f"{key} = {json.dumps(value)}"
+        if key in key_lines:
+            lines[key_lines[key]] = new_line
+        elif section_start >= 0:
+            lines.insert(insert_at if insert_at > section_start else section_start + 1,
+                         new_line)
+            # 后面的键要插在刚插入的行之后，保持段内顺序
+            insert_at += 1
+            for k in key_lines:
+                if key_lines[k] >= insert_at - 1:
+                    key_lines[k] += 1
+        else:
+            if lines and lines[-1].strip():
+                lines.append("")
+            lines.append(f"[{section}]")
+            lines.append(new_line)
+            section_start = len(lines) - 2
+            insert_at = len(lines)
+    LOCAL_CONFIG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return LOCAL_CONFIG_FILE
+
+
+def save_local_llm_endpoint(base_url: str, model: str, api_key: str | None = None) -> Path:
+    """把"当前使用的对话端点"写进 local.toml 的 [llm]（v4.7.0 设置页"应用"）。
+
+    base_url/model 必填；api_key=None 表示不动现有值（本地端点不填 key）。
+    调用方负责同时更新内存里的 CFG.llm，让它立即生效。
+    """
+    base_url = (base_url or "").strip().rstrip("/")
+    model = (model or "").strip()
+    if not base_url.lower().startswith(("http://", "https://")):
+        raise ValueError("端点地址必须以 http:// 或 https:// 开头")
+    if not model or len(model) > 128 or any(c.isspace() for c in model):
+        raise ValueError("模型名不能为空，且不能含空白字符（长度 1-128）")
+    updates: dict[str, str | None] = {"base_url": base_url, "model": model}
+    if api_key is not None:
+        api_key = api_key.strip()
+        if len(api_key) > 256:
+            raise ValueError("API key 太长（上限 256）")
+        updates["api_key"] = api_key
+    return _set_section_key("llm", updates)
+
+
+def save_local_llm_profile(name: str, base_url: str, model: str,
+                           api_key: str) -> Path:
+    """保存/更新一个自定义对话端点配置（local.toml 的 [llm.profiles.<名字>]）。
+
+    【为什么不复用 _set_section_key】嵌套表头 [llm.profiles.<名字>] 是"整块"
+    替换：同名 profile 直接整块重写，不同名追加到文件尾部；TOML 规定同名表
+    定义两次是语法错误，所以这里维护"块"而不是"键"。
+    名字限字母数字下划线连字符（1-40），防止点号把嵌套层级写歪。
+    """
+    name = (name or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name):
+        raise ValueError("配置名只能用字母/数字/下划线/连字符（长度 1-40）")
+    base_url = (base_url or "").strip().rstrip("/")
+    model = (model or "").strip()
+    api_key = (api_key or "").strip()
+    if not base_url.lower().startswith(("http://", "https://")):
+        raise ValueError("端点地址必须以 http:// 或 https:// 开头")
+    if not model or len(model) > 128 or any(c.isspace() for c in model):
+        raise ValueError("模型名不能为空，且不能含空白字符（长度 1-128）")
+    if len(api_key) > 256:
+        raise ValueError("API key 太长（上限 256）")
+    header = f"[llm.profiles.{name}]"
+    block = [header,
+             f"label = {json.dumps(name)}",
+             f"base_url = {json.dumps(base_url)}",
+             f"model = {json.dumps(model)}",
+             f"api_key = {json.dumps(api_key)}"]
+    if LOCAL_CONFIG_FILE.exists():
+        lines = LOCAL_CONFIG_FILE.read_text(encoding="utf-8").splitlines()
+    else:
+        lines = []
+    start = end = -1
+    for i, ln in enumerate(lines):
+        if ln.strip() == header:
+            start = i
+            end = i + 1
+            for j in range(i + 1, len(lines)):
+                s = lines[j].strip()
+                if s.startswith("[") and s.endswith("]"):
+                    break
+                end = j + 1
+            break
+    if start >= 0:
+        lines[start:end] = block
+    else:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.extend(block)
+    LOCAL_CONFIG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return LOCAL_CONFIG_FILE
+
+
+def save_local_memory_config(backend: str | None = None, model: str | None = None,
+                             base_url: str | None = None,
+                             api_key: str | None = None,
+                             confirm_remote: bool | None = None) -> Path:
+    """把记忆层（embedding）配置写进 local.toml 的 [memory]（v4.7.0 设置页）。
+
+    全部可选：None = 这一键不动。调用方负责同步内存里的 CFG.memory，
+    并重建 webui 的记忆库单例（webui._MEMORY_STORE = None）。
+    """
+    updates: dict[str, str | None] = {}
+    if backend is not None:
+        backend = backend.strip().lower()
+        if backend not in ("ollama", "siliconflow", "off"):
+            raise ValueError("backend 只能是 ollama / siliconflow / off")
+        updates["backend"] = backend
+    if model is not None:
+        model = model.strip()
+        if not model or len(model) > 128 or any(c.isspace() for c in model):
+            raise ValueError("模型名不能为空，且不能含空白字符（长度 1-128）")
+        updates["model"] = model
+    if base_url is not None:
+        base_url = base_url.strip().rstrip("/")
+        if base_url and not base_url.lower().startswith(("http://", "https://")):
+            raise ValueError("端点地址必须以 http:// 或 https:// 开头（留空 = 按 backend 推断）")
+        updates["base_url"] = base_url
+    if api_key is not None:
+        api_key = api_key.strip()
+        if len(api_key) > 256:
+            raise ValueError("API key 太长（上限 256）")
+        updates["api_key"] = api_key
+    if confirm_remote is not None:
+        updates["confirm_remote"] = "true" if confirm_remote else "false"
+    if not updates:
+        raise ValueError("没有要写的键")
+    return _set_section_key("memory", updates)
 
 
 def as_dict(cfg: Config) -> dict:

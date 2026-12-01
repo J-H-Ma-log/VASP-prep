@@ -731,5 +731,151 @@ class TestWeb(unittest.TestCase):
         self.assertIn("整数", ctx.exception.read().decode("utf-8"))
 
 
+class TestSettings(TestWeb):
+    """v4.7.0 设置页路由：端点列表/测试/应用/profile 保存/记忆层配置与测试。
+
+    隔离模式与 test_db_key_endpoint 相同：把 LOCAL_CONFIG_FILE 指进测试
+    tmp 目录，CFG.llm / CFG.memory / llm_profiles 的每个改动都 addCleanup
+    还原——测试绝不写仓库的 vasp-prep.local.toml，也绝不污染真实记忆库
+    （_MEMORY_STORE 保存/还原）。
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        from vasp_core import config as config_mod
+        self._saved_local = config_mod.LOCAL_CONFIG_FILE
+        config_mod.LOCAL_CONFIG_FILE = self.tmp / "vasp-prep.local.toml"
+        self.addCleanup(lambda: setattr(config_mod, "LOCAL_CONFIG_FILE", self._saved_local))
+        # CFG.llm 还原
+        saved_llm = (webui.CFG.llm.base_url, webui.CFG.llm.model, webui.CFG.llm.api_key)
+        self.addCleanup(lambda: setattr(webui.CFG.llm, "base_url", saved_llm[0]))
+        self.addCleanup(lambda: setattr(webui.CFG.llm, "model", saved_llm[1]))
+        self.addCleanup(lambda: setattr(webui.CFG.llm, "api_key", saved_llm[2]))
+        # CFG.memory 还原
+        mem = webui.CFG.memory
+        saved_mem = (mem.backend, mem.model, mem.base_url, mem.api_key, mem.confirm_remote)
+
+        def _restore_mem():
+            mem.backend, mem.model, mem.base_url = saved_mem[0], saved_mem[1], saved_mem[2]
+            mem.api_key, mem.confirm_remote = saved_mem[3], saved_mem[4]
+        self.addCleanup(_restore_mem)
+        # llm_profiles 与记忆库单例还原
+        self.addCleanup(lambda: setattr(webui.CFG, "llm_profiles", dict(webui.CFG.llm_profiles)))
+        self.addCleanup(lambda: setattr(webui, "_MEMORY_STORE", None))
+
+    def test_llm_endpoints_lists_builtin_and_current(self):
+        status, body = self._get("/api/llm/endpoints")
+        d = json.loads(body)
+        self.assertEqual(status, 200)
+        names = [e["name"] for e in d["endpoints"]]
+        for builtin in ("ollama-local", "deepseek", "siliconflow", "openai"):
+            self.assertIn(builtin, names)
+        self.assertTrue(all(e["builtin"] for e in d["endpoints"]))
+        self.assertEqual(d["current"]["model"], webui.CFG.llm.model)
+        # 列表里没有 api_key 字段，只有布尔
+        self.assertTrue(all("api_key" not in e for e in d["endpoints"]))
+
+    def test_llm_test_endpoint_offline(self):
+        # 127.0.0.1:1 端口 1：连接拒绝立刻返回，不 patch、不发外网
+        status, d = self._post("/api/llm/test", {
+            "base_url": "http://127.0.0.1:1/v1", "model": "x"})
+        self.assertEqual(status, 200)
+        self.assertTrue(d["ok"])
+        self.assertFalse(d["available"])
+
+    def test_llm_test_requires_url_and_model(self):
+        status, d = self._post("/api/llm/test", {"base_url": "ftp://x", "model": "m"})
+        self.assertEqual(status, 400)
+        self.assertIn("http", d["error"])
+        status, d = self._post("/api/llm/test", {"base_url": "http://127.0.0.1:1/v1"})
+        self.assertEqual(status, 400)
+        self.assertIn("模型名", d["error"])
+
+    def test_llm_endpoint_applies_and_persists(self):
+        # probe 会打真实云端 URL——打桩，断言"应用"动作本身
+        fake_probe = mock.MagicMock()
+        fake_probe.to_dict.return_value = {"available": True, "base_url": "x",
+                                           "elapsed_ms": 1, "reason": None,
+                                           "models": []}
+        with mock.patch.object(webui.llm_mod, "probe", return_value=fake_probe):
+            status, d = self._post("/api/llm/endpoint", {"name": "deepseek"})
+        self.assertEqual(status, 200)
+        self.assertEqual(d["applied"], "deepseek")
+        self.assertEqual(d["base_url"], "https://api.deepseek.com/v1")
+        self.assertEqual(d["model"], "deepseek-chat")
+        # 内存 CFG 立即生效
+        self.assertEqual(webui.CFG.llm.base_url, "https://api.deepseek.com/v1")
+        self.assertEqual(webui.CFG.llm.model, "deepseek-chat")
+        # 持久化到 local（tmp 目录），不碰仓库配置
+        text = webui.config_mod.LOCAL_CONFIG_FILE.read_text(encoding="utf-8")
+        self.assertIn("[llm]", text)
+        self.assertIn("deepseek-chat", text)
+
+    def test_llm_endpoint_unknown_name(self):
+        status, d = self._post("/api/llm/endpoint", {"name": "no-such"})
+        self.assertEqual(status, 400)
+        self.assertIn("没有这个端点配置", d["error"])
+
+    def test_llm_profile_save_merged_and_key_never_echoed(self):
+        status, d = self._post("/api/llm/profile/save", {
+            "name": "my-lab", "base_url": "http://10.0.0.5:8000/v1",
+            "model": "qwen3:32b", "api_key": "sk-secret-1"})
+        self.assertEqual(status, 200)
+        eps = {e["name"]: e for e in d["endpoints"]}
+        self.assertTrue(eps["my-lab"]["api_key_set"])
+        self.assertFalse(eps["my-lab"]["builtin"])
+        # key 绝不出现在响应里
+        self.assertNotIn("sk-secret-1", json.dumps(d))
+        # 落盘 + GET 列表也能看到
+        text = webui.config_mod.LOCAL_CONFIG_FILE.read_text(encoding="utf-8")
+        self.assertIn("[llm.profiles.my-lab]", text)
+        self.assertIn("sk-secret-1", text)   # local 文件里必须有（这才是存 key 的地方）
+        status, body = self._get("/api/llm/endpoints")
+        d2 = json.loads(body)
+        self.assertIn("my-lab", [e["name"] for e in d2["endpoints"]])
+        self.assertNotIn("sk-secret-1", body)
+        # 同名覆盖
+        status, d3 = self._post("/api/llm/profile/save", {
+            "name": "my-lab", "base_url": "http://10.0.0.5:8000/v1",
+            "model": "qwen3:14b", "api_key": ""})
+        self.assertEqual(status, 200)
+        text = webui.config_mod.LOCAL_CONFIG_FILE.read_text(encoding="utf-8")
+        self.assertNotIn("sk-secret-1", text)   # 整块替换，旧 key 清掉
+        self.assertIn("qwen3:14b", text)
+        self.assertEqual(text.count("[llm.profiles.my-lab]"), 1)  # 块不重复
+
+    def test_memory_config_get_and_apply_off(self):
+        status, body = self._get("/api/memory/config")
+        d = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertIn("backend", d["memory"])
+        self.assertNotIn("api_key\"", d["memory"])   # 只有 api_key_set 布尔
+        status, d = self._post("/api/memory/config", {"backend": "off"})
+        self.assertEqual(status, 200)
+        self.assertEqual(d["memory"]["backend"], "off")
+        self.assertFalse(d["stats"]["enabled"])
+        text = webui.config_mod.LOCAL_CONFIG_FILE.read_text(encoding="utf-8")
+        self.assertIn("backend = \"off\"", text)
+        self.assertEqual(webui.CFG.memory.backend, "off")
+
+    def test_memory_config_invalid_backend(self):
+        status, d = self._post("/api/memory/config", {"backend": "pinecone"})
+        self.assertEqual(status, 400)
+        self.assertIn("backend", d["error"])
+
+    def test_memory_test_endpoint_offline(self):
+        status, d = self._post("/api/memory/test", {
+            "backend": "ollama", "base_url": "http://127.0.0.1:1/v1",
+            "model": "bge-m3"})
+        self.assertEqual(status, 400)
+        self.assertIn("无法连接", d["error"])
+
+    def test_memory_test_remote_needs_confirm(self):
+        status, d = self._post("/api/memory/test", {
+            "backend": "siliconflow", "model": "bge-m3", "confirm_remote": False})
+        self.assertEqual(status, 400)
+        self.assertIn("confirm_remote", d["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

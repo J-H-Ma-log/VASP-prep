@@ -14,6 +14,8 @@
     GET  /api/browse       弹系统原生"选择文件夹"对话框（kind=source|output）
     GET  /api/layers       层识别（只读）：?source=&axis=&method=&tol= → 层表
     GET  /api/llm/models   列出模型端点上的可用模型（模型下拉框用，只读）
+    GET  /api/llm/endpoints 设置页端点列表：预设 + 自定义 profile（不含 key）
+    GET  /api/memory/config 设置页记忆层配置 + 库统计（只读）
     GET  /api/agent/status 智能体会话轮询：?after=序列号 → 事件增量 + diff
     GET  /api/memory/stats 记忆库统计 + 端点状态（历史算例页头部，只读）
     GET  /api/memory/list  ?query= 语义检索 / 不带 query 按时间浏览历史记录
@@ -28,6 +30,12 @@
     POST /api/agent/resume {session_id, instruction} → 续接同一会话（v4.5.0 多结果）
     POST /api/memory/index {roots?, limit?} → 重扫 runs/ 与 batches/ 建记忆索引
     POST /api/llm/model    {model} → 切换模型（存 local.toml + 立即生效）
+    POST /api/llm/test     {base_url, model, api_key?} → 设置页"测试连接"（不动配置）
+    POST /api/llm/endpoint {name} → 应用预设/自定义端点为当前对话模型
+    POST /api/llm/profile/save {name, base_url, model, api_key} → 存自定义端点
+    POST /api/memory/config {backend?, model?, base_url?, api_key?, confirm_remote?}
+                           → 应用记忆层配置（重建记忆库单例）
+    POST /api/memory/test  {backend?, model?, ...} → 记忆层"测试连接"（dims/延迟）
     POST /api/write        {job_id, confirm:true} → 真正写入输出目录
     错误统一返回 {"ok": false, "error": "..."}，网页上直接显示。
 
@@ -198,6 +206,43 @@ def _memory_store():
     return _MEMORY_STORE
 
 
+def _memory_public() -> dict:
+    """记忆层配置的对外视图：永不返回 api_key 本身，只有"是否已配"。"""
+    return {"backend": CFG.memory.backend, "model": CFG.memory.model,
+            "base_url": CFG.memory.base_url, "api_key_set": bool(CFG.memory.api_key),
+            "confirm_remote": CFG.memory.confirm_remote}
+
+
+def _merged_llm_profiles(cfg: config_mod.Config) -> list[dict]:
+    """内置预设 + 用户自定义端点合并成设置页的端点列表（不含 key 本身）。
+
+    自定义 profile 与预设同名时只覆盖连接参数（base_url/model），label 与
+    builtin 标记保持预设的——所以预设列表永远有兜底，用户改坏了也能删掉
+    local.toml 里对应块恢复原状。排序：预设在前，其余按名字。
+    """
+    merged: dict[str, dict] = {}
+    for name, preset in config_mod.LLM_PRESETS.items():
+        merged[name] = {"name": name, "label": preset["label"],
+                        "base_url": preset.get("base_url", ""),
+                        "model": preset.get("model", ""),
+                        "builtin": True, "api_key_set": False}
+    for name, prof in (cfg.llm_profiles or {}).items():
+        if name in merged:
+            item = merged[name]
+            for k in ("base_url", "model"):
+                if prof.get(k):
+                    item[k] = prof[k]
+            if prof.get("api_key"):
+                item["api_key_set"] = True
+        else:
+            merged[name] = {"name": name, "label": prof.get("label", name),
+                            "base_url": prof.get("base_url", ""),
+                            "model": prof.get("model", ""),
+                            "builtin": False,
+                            "api_key_set": bool(prof.get("api_key"))}
+    return sorted(merged.values(), key=lambda p: (not p["builtin"], p["name"]))
+
+
 def runtime_mode() -> dict:
     """判断当前进程是"普通启动"还是"受限环境（只能写程序目录）"。
 
@@ -247,7 +292,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/4.6.0"
+    server_version = "vasp-prep/4.7.0"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -440,6 +485,17 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/llm/models":
                 # 模型下拉框的数据源：只列名字，不鉴权、不返回 key。
                 return self._json(200, {"ok": True, **llm_mod.list_models(CFG)})
+            if path == "/api/llm/endpoints":
+                # 设置页对话模型卡：预设 + 自定义端点列表（不含 key 本身）。
+                return self._json(200, {"ok": True,
+                                        "endpoints": _merged_llm_profiles(CFG),
+                                        "current": {"base_url": CFG.llm.base_url,
+                                                    "model": CFG.llm.model,
+                                                    "privacy": CFG.llm.privacy}})
+            if path == "/api/memory/config":
+                # 设置页记忆模型卡：配置 + 库统计（只读 GET）。
+                return self._json(200, {"ok": True, "memory": _memory_public(),
+                                        "stats": _memory_store().stats()})
             if path == "/api/agent/status":
                 qs = parse_qs(urlparse(self.path).query)
                 try:
@@ -659,6 +715,120 @@ class Handler(BaseHTTPRequestHandler):
                                         "model_available": pr.available,
                                         "probe_reason": pr.reason,
                                         "models": pr.models})
+            if path == "/api/llm/test":
+                # 设置页"测试连接"：用表单里填的参数临时探活，不动任何配置。
+                base_url = str(data.get("base_url") or "").strip().rstrip("/")
+                model = str(data.get("model") or "").strip()
+                api_key = str(data.get("api_key") or "").strip()
+                if not base_url.lower().startswith(("http://", "https://")):
+                    raise PrepError("端点地址必须以 http:// 或 https:// 开头")
+                if not model:
+                    raise PrepError("请先填模型名")
+                # probe 读的是 cfg.llm.*（完整 Config），所以要包一层 Config，
+                # 只换 llm 段——直接传 LlmConfig 会 AttributeError → 500。
+                probe_cfg = config_mod.Config(llm=config_mod.LlmConfig(
+                    enabled=True, base_url=base_url, model=model,
+                    api_key=api_key or "ollama"))
+                pr = llm_mod.probe(probe_cfg, timeout=10.0)
+                out = pr.to_dict()
+                out["ok"] = True
+                return self._json(200, out)
+            if path == "/api/llm/endpoint":
+                # 设置页"应用"：把选中的端点配置（预设或自定义 profile）设为
+                # 当前对话端点。运行中的智能体会话在 start 时已捕获自己的 cfg，
+                # 不受影响——切换只对之后新开的会话生效。
+                name = str(data.get("name") or "").strip()
+                prof = next((p for p in _merged_llm_profiles(CFG) if p["name"] == name), None)
+                if prof is None:
+                    raise PrepError(f"没有这个端点配置：{name}（先在设置页保存）")
+                base_url = prof["base_url"]
+                model = prof["model"]
+                if not base_url or not model:
+                    raise PrepError(f"端点配置 {name} 缺少地址或模型名，请先补全再应用")
+                api_key = prof["api_key"] if prof.get("api_key_set") else None
+                try:
+                    config_mod.save_local_llm_endpoint(base_url, model, api_key)
+                except ValueError as exc:
+                    raise PrepError(str(exc)) from exc
+                CFG.llm.base_url = base_url
+                CFG.llm.model = model
+                if api_key is not None:
+                    CFG.llm.api_key = api_key
+                pr = llm_mod.probe(CFG, timeout=10.0)
+                return self._json(200, {"ok": True, "applied": name,
+                                        "base_url": base_url, "model": model,
+                                        "probe": pr.to_dict()})
+            if path == "/api/llm/profile/save":
+                # 设置页"保存为自定义端点"：写 [llm.profiles.<名字>] 整块，
+                # 同名覆盖；只入 local.toml（本机私有），绝不返回 key 本身。
+                name = str(data.get("name") or "").strip()
+                base_url = str(data.get("base_url") or "").strip()
+                model = str(data.get("model") or "").strip()
+                api_key = str(data.get("api_key") or "").strip()
+                try:
+                    config_mod.save_local_llm_profile(name, base_url, model, api_key)
+                except ValueError as exc:
+                    raise PrepError(str(exc)) from exc
+                CFG.llm_profiles[name] = {"label": name, "base_url": base_url.rstrip("/"),
+                                          "model": model, "api_key": api_key}
+                return self._json(200, {"ok": True, "name": name,
+                                        "endpoints": _merged_llm_profiles(CFG)})
+            if path == "/api/memory/test":
+                # 设置页记忆层"测试连接"：临时 MemoryConfig 探活（不落盘、
+                # 不重建单例），返回 embedding 维度与延迟。
+                mm = dict(data or {})
+                probe_cfg = config_mod.MemoryConfig(
+                    backend=str(mm.get("backend") or CFG.memory.backend),
+                    model=str(mm.get("model") or CFG.memory.model),
+                    base_url=str(mm.get("base_url") or "").strip(),
+                    api_key=str(mm.get("api_key") or "").strip(),
+                    api_key_env=CFG.memory.api_key_env,
+                    confirm_remote=bool(mm.get("confirm_remote", CFG.memory.confirm_remote)),
+                    timeout=10,
+                )
+                try:
+                    base, key = memory_mod.resolve_endpoint(probe_cfg)
+                    info = memory_mod.EmbeddingClient(base, probe_cfg.model,
+                                                      api_key=key,
+                                                      timeout=probe_cfg.timeout).probe()
+                except memory_mod.MemoryUnavailable as exc:
+                    raise PrepError(str(exc)) from exc
+                return self._json(200, {"ok": True, **info})
+            if path == "/api/memory/config":
+                # 设置页记忆层"应用"：写 [memory] + 同步内存 CFG + 重建记忆库
+                # 单例（backend/端点变了必须重建，旧的 sqlite 连接不能带新配置）。
+                backend = data.get("backend")
+                model = data.get("model")
+                base_url = data.get("base_url")
+                api_key = data.get("api_key")
+                confirm_remote = data.get("confirm_remote")
+                try:
+                    config_mod.save_local_memory_config(
+                        backend=str(backend) if backend is not None else None,
+                        model=str(model) if model is not None else None,
+                        base_url=str(base_url) if base_url is not None else None,
+                        api_key=str(api_key) if api_key is not None else None,
+                        confirm_remote=(bool(confirm_remote)
+                                        if confirm_remote is not None else None))
+                except ValueError as exc:
+                    raise PrepError(str(exc)) from exc
+                if backend is not None:
+                    CFG.memory.backend = str(backend).strip().lower()
+                if model is not None:
+                    CFG.memory.model = str(model).strip()
+                if base_url is not None:
+                    CFG.memory.base_url = str(base_url).strip().rstrip("/")
+                if api_key is not None:
+                    CFG.memory.api_key = str(api_key).strip()
+                if confirm_remote is not None:
+                    CFG.memory.confirm_remote = bool(confirm_remote)
+                global _MEMORY_STORE
+                # use_cache=False：open_store 的 _STORE_CACHE 按路径缓存、不看
+                # 配置——不关缓存会拿回旧端点的库，"切到 off 仍然 enabled"。
+                _MEMORY_STORE = memory_mod.open_store(CFG.memory, use_cache=False)
+                return self._json(200, {"ok": True,
+                                        "memory": _memory_public(),
+                                        "stats": _memory_store().stats()})
             if path == "/api/write":
                 jid = str(data.get("job_id") or "")
                 if not data.get("confirm"):

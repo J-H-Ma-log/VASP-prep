@@ -227,9 +227,11 @@ class TestWrite(Base):
     def test_write_twice_creates_second_batch(self):
         """同名批次第二次预览会落到 <批次>_2，不覆盖上一次结果。"""
         self.mat("Cu")
-        pv = self.preview()
+        # 用固定批次名：默认名带分钟级时间戳，两次预览跨过分钟边界时
+        # 名字不同、根本不会触发 _2 后缀（曾造成偶发失败）
+        pv = self.preview(name="同名批次")
         batch.write_batch(pv)
-        pv2 = self.preview()
+        pv2 = self.preview(name="同名批次")
         self.assertNotEqual(pv["batch_dir"], pv2["batch_dir"])
         self.assertTrue(Path(pv2["batch_dir"]).name.endswith("_2"))
         pv2 = batch.write_batch(pv2)

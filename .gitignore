@@ -13,6 +13,11 @@ cache/
 .tmp_nl/
 .tmp_dialog/
 .tmp_build/
+.tmp_agent/
+agent_trace.jsonl
+
+# 测试临时目录（每次跑测试都会新建/删除，不进版本库）
+tests/_tmp/
 
 # 本机私有配置（MP API key 等敏感信息，绝不进版本库）
 vasp-prep.local.toml

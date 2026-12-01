@@ -187,3 +187,139 @@ def check_kpoints(kp: Kpoints | None, *, lattice: list[list[float]] | None = Non
         out.append({"level": "WARN", "code": "slab-kz",
                     "message": f"表面体系通常 z 方向只取 1 个 K 点，当前 mesh={kp.mesh}"})
     return out
+
+
+# ---------------------------------------------------------------------------
+# 解析：把现有 KPOINTS 文本读回 Kpoints 对象（v4.4.0，智能体读文件用）
+# ---------------------------------------------------------------------------
+
+def _strip_label(line: str) -> tuple[str, str]:
+    """把一行拆成 (数值部分, 标签)。VASP 的行内注释以 ! 或 # 开头。"""
+    label = ""
+    for mark in ("!", "#"):
+        if mark in line:
+            line, _, tail = line.partition(mark)
+            label = tail.strip()
+            break
+    return line.strip(), label
+
+
+def _parse_floats(text: str, what: str, *, allow_int: bool = False) -> list[float]:
+    """把一段文本解析成数字列表；allow_int=False 时遇到整数也当浮点收下。"""
+    parts = text.split()
+    if not parts:
+        raise StructureError(f"{what}是空的")
+    out: list[float] = []
+    for p in parts:
+        try:
+            out.append(float(p))
+        except ValueError as exc:
+            raise StructureError(f"{what}里有非数字 {p!r}：{text!r}") from exc
+    return out
+
+
+def parse_kpoints_text(text: str, *, source: str = "<text>") -> Kpoints:
+    """把 KPOINTS 文本解析成 Kpoints（支持 gamma/mp/line/explicit 四种）。
+
+    【做什么】与 render_kpoints 互逆；智能体模式里"读现有 KPOINTS → 改 → 校验"
+             靠它闭环。解析失败抛 StructureError，调用方决定怎么提示。
+    【为什么不支持所有写法】VASP 的 KPOINTS 有很多自由变体（大写小写、额外空白、
+             shift 网格），这里支持项目自己渲染的四种 + 常见大小写/空白容差；
+             不认识的组合明确报错，绝不猜——猜错的 K 点比没有 K 点更危险。
+    【不这么干会怎样】宽松解析会把 shift 网格、稀疏点列悄悄当成 gamma 网格写回，
+             用户计算就静默地变了。
+    """
+    if not isinstance(text, str) or not text.strip():
+        raise StructureError(f"KPOINTS 文本是空的：{source}")
+    raw_lines = text.replace("\r\n", "\n").split("\n")
+    # 丢掉整行注释与空行；行号只用于报错定位，过滤后顺序仍与语义一致
+    lines = [ln for ln in (ln.strip() for ln in raw_lines) if ln and not ln.startswith("#")]
+    if len(lines) < 3:
+        raise StructureError(f"KPOINTS 至少要有 3 行（注释/nks/类型）：{source}，"
+                             f"现在只有 {len(lines)} 行")
+
+    comment = lines[0]
+    try:
+        nks = int(float(lines[1].split()[0]))
+    except (ValueError, IndexError) as exc:
+        raise StructureError(f"KPOINTS 第 2 行应是 K 点个数（整数）：{lines[1]!r}") from exc
+    if nks < 0:
+        raise StructureError(f"KPOINTS 第 2 行的 K 点个数不能为负：{nks}")
+    head3 = lines[2].strip().lower()
+
+    # ---- 自动网格：gamma / Monkhorst-Pack ----
+    if nks == 0 or head3 in ("gamma", "monkhorst-pack", "monkhorst_pack"):
+        if nks != 0:
+            raise StructureError(f"KPOINTS 写了 {nks} 个 K 点，第 3 行却是网格声明 {lines[2]!r}，"
+                                 "两者矛盾，请检查文件")
+        kind = lines[2].strip().lower()
+        if kind.startswith("g"):
+            mode = "gamma"
+        elif kind.startswith("m"):
+            mode = "mp"
+        else:
+            raise StructureError(f"KPOINTS 第 3 行应是 Gamma 或 Monkhorst-Pack：{lines[2]!r}")
+        if len(lines) < 4:
+            raise StructureError("KPOINTS 自动网格缺少第 4 行（mesh 三个整数）")
+        mesh_txt, _ = _strip_label(lines[3])
+        mesh_vals = _parse_floats(mesh_txt, "KPOINTS 第 4 行 mesh")
+        if len(mesh_vals) != 3 or any(abs(v - round(v)) > 1e-9 for v in mesh_vals):
+            raise StructureError(f"KPOINTS mesh 需要 3 个整数，收到 {mesh_vals!r}")
+        mesh = [int(round(v)) for v in mesh_vals]
+        shift_vals = None
+        if len(lines) >= 5:
+            shift_txt, _ = _strip_label(lines[4])
+            if shift_txt:
+                shift_vals = _parse_floats(shift_txt, "KPOINTS 第 5 行 shift")
+                if len(shift_vals) != 3:
+                    raise StructureError(f"KPOINTS shift 需要 3 个数，收到 {shift_vals!r}")
+                if any(abs(v) > 1e-9 for v in shift_vals):
+                    raise StructureError(
+                        f"KPOINTS 带了非零 shift {shift_vals!r}：本程序支持 Gamma/MP 网格"
+                        "但不支持带平移的网格；请手动改这个文件或改用显式 K 点")
+        return Kpoints(mode=mode, mesh=mesh, coord="Reciprocal", comment=comment)
+
+    # ---- line-mode / 显式点列（共同：第 3 行后要有坐标声明） ----
+    if "line" in head3:
+        if len(lines) < 4:
+            raise StructureError("KPOINTS line 模式缺少第 4 行（Reciprocal/Cartesian）")
+        coord_txt = lines[3].strip()
+        coord = "Cartesian" if coord_txt.lower().startswith("c") else "Reciprocal"
+        rest = lines[4:]
+        if not rest:
+            raise StructureError("KPOINTS line 模式没有任何线段数据")
+        if len(rest) % 2 != 0:
+            raise StructureError(f"KPOINTS line 模式的数据行数应为偶数（每段 2 行），"
+                                 f"现在是 {len(rest)} 行，请检查是否有缺失")
+        segments: list[dict] = []
+        for i in range(0, len(rest), 2):
+            a_txt, la = _strip_label(rest[i])
+            b_txt, lb = _strip_label(rest[i + 1])
+            a = _parse_floats(a_txt, f"KPOINTS 第 {i + 5} 行（线段起点）")
+            b = _parse_floats(b_txt, f"KPOINTS 第 {i + 6} 行（线段终点）")
+            if len(a) != 3 or len(b) != 3:
+                raise StructureError(f"KPOINTS 线段端点需要 3 个坐标：{a!r} / {b!r}")
+            segments.append({"from": a, "to": b, "points": nks,
+                             "label_from": la, "label_to": lb})
+        if nks < 2:
+            raise StructureError(f"KPOINTS line 模式每段点数必须 ≥2，收到 {nks}")
+        return Kpoints(mode="line", segments=segments, coord=coord, comment=comment)
+
+    # ---- 显式点列 ----
+    coord_txt = lines[2].strip()
+    coord = "Cartesian" if coord_txt.lower().startswith("c") else "Reciprocal"
+    rest = lines[3:]
+    if len(rest) < nks:
+        raise StructureError(f"KPOINTS 声明了 {nks} 个 K 点，但只有 {len(rest)} 行数据")
+    points: list[dict] = []
+    for i, ln in enumerate(rest[:nks], 1):
+        body, label = _strip_label(ln)
+        vals = _parse_floats(body, f"KPOINTS 显式点第 {i} 行")
+        if len(vals) != 4:
+            raise StructureError(f"KPOINTS 显式点每行应是「3 坐标 + 1 权重」，"
+                                 f"第 {i} 行收到 {len(vals)} 个数：{body!r}")
+        w = vals[3]
+        if w < 0:
+            raise StructureError(f"KPOINTS 显式点第 {i} 行权重为负：{w}")
+        points.append({"coords": vals[:3], "weight": w, "label": label})
+    return Kpoints(mode="explicit", points=points, coord=coord, comment=comment)

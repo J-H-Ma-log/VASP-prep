@@ -1,8 +1,78 @@
-# 版本历史（v1 → v4.3.1）
+# 版本历史（v1 → v4.4.0）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v4.4.0 — 智能体模式：模型自主修改 POSCAR/INCAR/KPOINTS（2026-12-01）
+
+**新增**
+
+- **智能体工作流**（本次主体）：一句自然语言任务交给模型，它自己读文件、
+  调工具、逐步修改前处理三件套；每步经过校验并生成 diff，用户点「写入」
+  才落盘 `runs/<名称>/`（新目录，绝不覆盖）。
+  - 源目录**只读**：开工时把 POSCAR（及已有 INCAR/KPOINTS）复制进暂存
+    工作区 `.tmp_agent/<会话>/`（`vasp_core/workspace.py`），所有修改只
+    发生在暂存区；失败的操作天然不落盘（全成功才写回）。
+  - **KPOINTS 解析器**（`kpoints.parse_kpoints_text`）：gamma/MP/line/
+    explicit 四模式解析、行内注释剥离、错误全中文带行号——智能体"读现有
+    K 点"的前提，此前只有生成器没有解析器。
+  - **8 个新工具**（`tools.py`，共 16 个）：`read_file`、`read_kpoints`、
+    `apply_ops`（复用全部结构算子）、`edit_incar`（白名单严格校验 + 未知键
+    只警告 + 危险键需 `allow_dangerous`）、`edit_kpoints`、
+    `replace_file_text`（兜底整文替换，必须过解析器往返校验；POSCAR 构成
+    变化需显式 `allow_structure_change`）、`validate_inputs`（一致性检查
+    + verdict）、`commit_job`。暂存类工具只对智能体会话开放（需要上下文
+    注入 Workspace，MCP/无会话调用得到明确的 no-session 错误）。
+  - **事件化模型循环**（`agent.py` 重构）：`run_agent` 生成器逐事件产出
+    （turn/tool_call/tool_result/final…），CLI 与网页消费同一条事件流；
+    模型不支持原生 function calling 时自动降级 **JSON 动作协议**
+    （`{"action":...}` / `{"final":...}`），连续两次坏 JSON 才报错；
+    `cancel_check` 支持协作式停止。
+  - **写盘闸**：`commit_job`/`write_inputs` 属 mutating 工具，循环层在
+    `yes_write=False`（网页会话恒为此值）时拦截为"写入需要确认"——
+    模型在网页里永远拿不到写盘权限。
+  - **网页会话管理**（`agent_service.py`）：同一时刻一个活跃会话、后台
+    线程跑循环、事件增量轮询、协作停止、`write` 走 `ws_commit` 并附
+    `agent_report.md`（任务/模型/时间/变更文件）。
+  - **网页**：第 6 页签「智能体」（源目录+任务 → 时间线实时滚动 → 三个
+    diff → 写入）；页头新增**模型下拉框**（`GET /api/llm/models` 列出端点
+    全部模型，选中写 `vasp-prep.local.toml` 并立即探活——`config.py` 新增
+    `save_local_llm_model`，重启仍生效）。
+  - 新路由：`GET /api/agent/status`、`POST /api/agent/start|stop|write`、
+    `GET /api/llm/models`、`POST /api/llm/model`。
+  - 命令行：`python -m vasp_core.agent --source 目录 --task "..."`
+    （`--yes-write` 才允许模型写盘）。
+  - **隐私按端点判定**：回环地址（127.0.0.1/localhost）端点工具结果全文
+    可见，远程端点自动降为摘要级别。
+  - 默认模型 `qwen3.5:4b`（RTX 5060 Laptop 8GB 档；`qwen3:8b`/`qwen3:14b`
+    为 12GB+ 档备选）；详见 `docs/智能体.md`。
+
+**修改**
+
+- `tools.py`：`_register` 支持 handler 需要会话上下文（`takes_ctx` 自动
+  探测）与 `staging` 标记（暂存类写操作）；`dispatch(name, args, ctx)`；
+  `__version__` 随包更新到 4.4.0。
+- `web/index.html`：页头模型下拉框、智能体页签与其时间线/diff 渲染逻辑
+  （复用层间平移/旋转的分层表格与 diff 页签样式）。
+- `.gitignore`：补 `.tmp_agent/`、`agent_trace.jsonl`、`tests/_tmp/`。
+- 修复 `tests.test_batch` 的偶发失败：批次默认名带分钟级时间戳，两次预览
+  恰好跨过分钟边界时名字不同、触发不了 `_2` 后缀；改用固定批次名测试
+  （`unique_dir` 的后缀行为不变，只是不再掷骰子）。
+
+**验证**
+
+- 新增 5 组测试共 101 项全绿：`tests.test_workspace` 30（暂存区增删改查、
+  全批原子性、危险键/未知键策略、K 点 roundtrip、commit 绝不覆盖）、
+  `tests.test_agent_tools` 26（16 工具注册表、no-session 拒绝、写盘闸、
+  confirm/path 校验）、`tests.test_agent_session` 20（假模型驱动完整回合、
+  role:tool 回放、JSON 兜底降级、连续坏 JSON、取消、无效参数）、
+  `tests.test_agent_service` 17（探活拦截、单会话约束、增量轮询、停止、
+  写入与绝不覆盖）、`tests.test_webui` 增 8（新路由形状、智能体端到端
+  start→轮询→写入、模型切换隔离）。
+- 全量回归：除既有的 34 个环境性失败（31 个 test_tools 沙箱拒写
+  `.tmp_build` + 3 个 test_db 本机已配 MP key）外全部通过，零新增失败；
+  全量 356 项（v4.3.1 时 253 项）。
 
 ## v4.3.1 — "没有这个接口"要能自己说明白（2026-11-30）
 

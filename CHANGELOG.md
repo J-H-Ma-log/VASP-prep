@@ -1,8 +1,40 @@
-# 版本历史（v1 → v4.4.0）
+# 版本历史（v1 → v4.4.1）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v4.4.1 — 智能体空响应容错（2026-12-01）
+
+**背景**：实测 Ollama `qwen3.5:4b` 跑智能体，第 7 轮（喂入 5 个
+read_structure 结果后）模型返回 `content=""` 且 `tool_calls=[]` 的纯空响应，
+v4.4.0 直接抛错终止会话，没有任何诊断。
+
+**根因**（从 `.tmp_agent/<会话>/workspace/agent_trace.jsonl` 核实）：
+本地小模型 + Ollama 的常见组合病——① Ollama 默认上下文窗口小，
+多轮工具结果把 prompt 挤爆后被静默截断，模型看到残缺输入直接吐 EOS；
+② qwen3 系思考模型会把输出放进非标准的 `message.reasoning` 字段、
+`content` 留空（我们此前不读这个字段）。
+
+**修复**（`vasp_core/agent.py`）
+
+- 空响应不再一炸了之：先给模型追加一条提醒（"你的上一条回复是空的，
+  请直接调用一个工具或给出最终答复"）并重试，连续 3 次才停止，
+  停止时带完整诊断（finish_reason、reasoning 是否非空、上下文体量、
+  Ollama 提示设 `OLLAMA_CONTEXT_LENGTH=16384`）。
+- `call_model` 顺带捕获 `finish_reason` 与非标准 `reasoning`/
+  `reasoning_content` 字段，写进 trace（`has_reasoning`），供诊断。
+- 回放给端点的 assistant 消息只保留标准字段（role/content/tool_calls），
+  剥掉诊断键与 reasoning 等非标准扩展，避免严格网关拒绝。
+- 单条工具结果超过 6000 字符截中间保留头尾（缺口明确标注，
+  不伪造完整性），保护小上下文本地模型。
+- 上下文总量超过 30000 字符时发 WARN 提示（约 7.5k token）。
+
+**验证**
+
+- `tests.test_agent_session` 25 项（新增 5 项：空响应重试后恢复、
+  3 次空响应带 Ollama 诊断停止、reasoning 字段回放剥离、截断单元 +
+  端到端截断标记进入 tool 消息）；agent 相关测试全绿。
 
 ## v4.4.0 — 智能体模式：模型自主修改 POSCAR/INCAR/KPOINTS（2026-12-01）
 

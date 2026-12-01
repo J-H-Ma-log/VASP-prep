@@ -233,6 +233,79 @@ class TestJsonFallback(AgentBase):
         self.assertIn("只输出一个 JSON 对象", calls[1]["messages"][0]["content"])
 
 
+class TestEmptyResponse(AgentBase):
+    """空响应容错：先提醒重试，连续 3 次带诊断停止（v4.4.1）。"""
+
+    def test_empty_retried_then_final(self):
+        script = [
+            _msg(None),                 # 空响应 1
+            _msg(None),                 # 空响应 2
+            _msg("已经改好，ENCUT 调到 520。"),
+        ]
+        events, calls = self.drive(script)
+        notices = [e for e in events if e["event"] == "notice"]
+        self.assertEqual(len(notices), 2)
+        self.assertIn("空响应", notices[0]["message"])
+        self.assert_finished(events)
+        # 重试时给模型追加了一条提醒 user 消息
+        self.assertIn("你的上一条回复是空的", calls[1]["messages"][-1]["content"])
+
+    def test_empty_three_times_stops_with_diagnosis(self):
+        script = [_msg(None), _msg(None), _msg(None)]
+        events = []
+        with mock.patch.object(agent, "call_model",
+                               side_effect=lambda **kw: script.pop(0)):
+            with self.assertRaises(AgentError) as cm:
+                for ev in run_agent(base_url="http://127.0.0.1:11434/v1",
+                                    api_key=None, model="fake", task="任务",
+                                    max_turns=8, yes_write=True, timeout=5.0,
+                                    ctx=self.ctx):
+                    events.append(ev)
+        msg = str(cm.exception)
+        self.assertIn("连续 3 次返回空响应", msg)
+        self.assertIn("OLLAMA_CONTEXT_LENGTH", msg)  # 11434 端口 → Ollama 提示
+        self.assertFalse(script, "诊断应在第 3 次空响应时触发（脚本应恰好用完）")
+
+    def test_reasoning_field_stripped_on_replay(self):
+        # Ollama 思考模型会把 reasoning 放进消息：回放时必须剥掉
+        first = _msg("看一下。", calls=[("c1", "read_file", {"name": "POSCAR"})])
+        first["reasoning"] = "先读 POSCAR 再决定"
+        script = [first, _msg("完成。")]
+        _events, calls = self.drive(script)
+        assistant = [m for m in calls[1]["messages"] if m["role"] == "assistant"]
+        self.assertTrue(assistant)
+        for m in assistant:
+            self.assertNotIn("reasoning", m)
+
+    def test_tool_result_truncated(self):
+        # _cap_result_json 单元断言：超长截中间、缺口数值有标注、不超长原样
+        capped = agent._cap_result_json("x" * 8000)
+        self.assertIn("[工具结果过长，已省略中间 2600 字符]", capped)
+        self.assertLess(len(capped), agent._RESULT_MAX_CHARS + 100)
+        self.assertEqual(agent._cap_result_json("z" * 100), "z" * 100)
+
+    def test_truncated_result_reaches_model(self):
+        # 端到端：阈值调低后，回放给模型的 tool 消息确实带截断标记
+        (self.ws.dir / "INCAR").write_text("SYSTEM = big\n" + "# pad\n" * 1200,
+                                           encoding="utf-8")
+        recorded = {}
+
+        def fake_call(**kw):
+            recorded.setdefault("n", []).append([dict(m) for m in kw["messages"]])
+            if len(recorded["n"]) == 1:
+                return _msg(None, calls=[("c1", "read_file", {"name": "INCAR"})])
+            return _msg("读完了。")
+
+        with mock.patch.object(agent, "call_model", side_effect=fake_call), \
+             mock.patch.object(agent, "_RESULT_MAX_CHARS", 500), \
+             contextlib.redirect_stdout(io.StringIO()):
+            list(run_agent(base_url="http://fake", api_key=None, model="fake",
+                           task="任务", max_turns=8, yes_write=True,
+                           timeout=5.0, ctx=self.ctx))
+        tool_msg = [m for m in recorded["n"][1] if m["role"] == "tool"][0]
+        self.assertIn("[工具结果过长", tool_msg["content"])
+
+
 class TestFinalViaJson(AgentBase):
 
     def test_json_final(self):

@@ -57,7 +57,7 @@ class AgentBase(unittest.TestCase):
         self.ws = create(self.src, self.sid)
         self.ctx = {"workspace": self.ws, "meta": {"task": "测试", "model": "fake"}}
 
-    def drive(self, script, *, yes_write=True, max_turns=8, cancel_check=None):
+    def drive(self, script, *, yes_write=True, max_turns=8, cancel_check=None, **kw):
         # 注意：不能叫 run——unittest.TestCase.run(result) 是框架的执行入口，
         # 覆盖它会让测试执行器把 result 当脚本传进来。
         calls = []
@@ -79,7 +79,7 @@ class AgentBase(unittest.TestCase):
                 for ev in run_agent(base_url="http://fake", api_key=None,
                                     model="fake", task="任务", max_turns=max_turns,
                                     yes_write=yes_write, timeout=5.0,
-                                    ctx=self.ctx, cancel_check=cancel_check):
+                                    ctx=self.ctx, cancel_check=cancel_check, **kw):
                     events.append(ev)
         self.assertFalse(script, "假模型的脚本没被用完：循环提前退出？")
         return events, calls
@@ -388,6 +388,158 @@ class TestExtractAction(AgentBase):
         self.assertIsNone(agent._extract_action("完全没有 JSON"))
         self.assertIsNone(agent._extract_action('{"action": broken'))
         self.assertIsNone(agent._extract_action(""))
+
+
+class TestContextBudget(AgentBase):
+    """上下文预算：超限压缩 + 摘要注入 + 丢全文入记忆库（v4.5.0）。
+
+    预算下限是 1000 字符，keep_recent 下限是 2，且要 3 个 assistant 块才能找到
+    压缩边界——所以脚本都是"大结果 + 两个小结果"，第四轮请求前触发压缩。
+    """
+
+    def _big_incar(self):
+        (self.ws.dir / "INCAR").write_text(
+            "ENCUT = 500\n" + "# " + "x" * 1400 + "\n", encoding="utf-8")
+
+    def test_compaction_notice_and_summary(self):
+        self._big_incar()
+        script = [
+            _msg(None, calls=[("c1", "read_file", {"name": "INCAR"})]),   # 大结果
+            _msg(None, calls=[("c2", "read_file", {"name": "POSCAR"})]),
+            _msg(None, calls=[("c3", "read_file", {"name": "KPOINTS"})]),
+            _msg("读完了，INCAR 里 ENCUT 是 500。"),
+        ]
+        events, calls = self.drive(script, context_chars=1000, keep_recent=2)
+        notices = [e for e in events if e["event"] == "notice"
+                   and "压缩" in (e.get("message") or "")]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("未启用", notices[0]["message"])
+        # 第四次请求：system + 任务重述/摘要 + 最近两轮，体量必须受控
+        self.assertLessEqual(calls[3]["n_messages"], 6)
+        joined = "\n".join(m.get("content") or "" for m in calls[3]["messages"])
+        self.assertIn("【历史摘要】", joined)
+        self.assertIn("原任务", joined)
+        self.assertIn("read_file", joined)  # 被丢的调用进了一行摘要
+
+    def test_dropped_fulltext_lands_in_memory(self):
+        self._big_incar()
+        from _fixtures import FakeEmbedClient
+        from vasp_core.memory import VectorStore
+        store = VectorStore(self.tmp / "mem.sqlite3", client=FakeEmbedClient())
+        script = [
+            _msg(None, calls=[("c1", "read_file", {"name": "INCAR"})]),
+            _msg(None, calls=[("c2", "read_file", {"name": "POSCAR"})]),
+            _msg(None, calls=[("c3", "read_file", {"name": "KPOINTS"})]),
+            _msg("完成。"),
+        ]
+        events, _ = self.drive(script, context_chars=1000, keep_recent=2, memory=store)
+        notices = [e for e in events if e["event"] == "notice"]
+        self.assertTrue(notices and "存入记忆库" in notices[0]["message"])
+        hits, reason = store.search("ENCUT", k=3)
+        self.assertTrue(hits, f"被压缩的全文应入记忆库（reason={reason}）")
+        self.assertEqual(hits[0]["kind"], "tool_result")
+        self.assertIn("ENCUT", hits[0]["text"])
+
+    def test_memory_off_still_compacts(self):
+        # memory=None：压缩照常（只丢不入库），绝不因记忆层缺失而失败
+        self._big_incar()
+        script = [
+            _msg(None, calls=[("c1", "read_file", {"name": "INCAR"})]),
+            _msg(None, calls=[("c2", "read_file", {"name": "POSCAR"})]),
+            _msg(None, calls=[("c3", "read_file", {"name": "KPOINTS"})]),
+            _msg("完成。"),
+        ]
+        events, calls = self.drive(script, context_chars=1000, keep_recent=2)
+        notices = [e for e in events if e["event"] == "notice"
+                   and "压缩" in (e.get("message") or "")]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("未启用", notices[0]["message"])
+        self.assertIn("【历史摘要】",
+                      "\n".join(m.get("content") or "" for m in calls[3]["messages"]))
+
+    def test_seed_summary_injected(self):
+        script = [_msg("收到前情，直接给结论。")]
+        _events, calls = self.drive(script,
+                                    seed_summary="- 调用 read_structure(结构 = MoS2)")
+        first_user = [m for m in calls[0]["messages"] if m["role"] == "user"]
+        self.assertTrue(any("【前情摘要】" in (m.get("content") or "")
+                            and "MoS2" in (m.get("content") or "")
+                            for m in first_user))
+
+    def test_session_path_in_system_prompt(self):
+        script = [_msg("好。")]
+        _events, calls = self.drive(script)
+        sysmsg = calls[0]["messages"][0]["content"]
+        self.assertIn("暂存工作区", sysmsg)
+        self.assertIn(str(self.ws.dir), sysmsg)
+        self.assertIn("runs/", sysmsg)  # 提醒别去翻历史目录
+
+
+class TestDedup(AgentBase):
+    """同名同参数只读调用去重；暂存写成功后纪元 +1 放行重读（v4.5.0）。"""
+
+    def test_same_readonly_call_deduped(self):
+        poscar = str(self.src / "POSCAR")
+        script = [
+            _msg(None, calls=[("c1", "read_structure", {"path": poscar})]),
+            _msg(None, calls=[("c2", "read_structure", {"path": poscar})]),
+            _msg("第二次是复读，我知道了。"),
+        ]
+        events, _ = self.drive(script)
+        trs = [e for e in events if e["event"] == "tool_result"]
+        self.assertTrue(trs[0]["ok"], trs[0])
+        self.assertTrue(trs[1]["ok"])
+        self.assertTrue(trs[1].get("dedup"))
+        self.assertIn("与第 1 轮", trs[1].get("note") or "")
+
+    def test_staging_write_bumps_epoch(self):
+        # 读 INCAR → 暂存改 ENCUT → 再读同名同参数：纪元已变，必须给新结果
+        script = [
+            _msg(None, calls=[("c1", "read_file", {"name": "INCAR"})]),
+            _msg(None, calls=[("c2", "edit_incar", {"set": {"ENCUT": 520}})]),
+            _msg(None, calls=[("c3", "read_file", {"name": "INCAR"})]),
+            _msg("现在读到的是新值。"),
+        ]
+        events, _ = self.drive(script)
+        trs = [e for e in events if e["event"] == "tool_result"]
+        self.assertFalse(trs[0].get("dedup"))
+        self.assertFalse(trs[2].get("dedup"), "写后重读被误去重")
+        # 新结果必须反映 520（第一次读到的是 400）
+        self.assertIn("520", json.dumps(trs[2]["result"], ensure_ascii=False))
+
+    def test_different_args_not_deduped(self):
+        script = [
+            _msg(None, calls=[("c1", "read_file", {"name": "POSCAR"})]),
+            _msg(None, calls=[("c2", "read_file", {"name": "INCAR"})]),
+            _msg("两个文件都读了。"),
+        ]
+        events, _ = self.drive(script)
+        trs = [e for e in events if e["event"] == "tool_result"]
+        self.assertFalse(trs[1].get("dedup"))
+
+
+class TestMemoryHook(AgentBase):
+    """记忆层挂钩：最终答复入库；库挂掉不拖垮会话。"""
+
+    def test_final_answer_remembered(self):
+        from _fixtures import FakeEmbedClient
+        from vasp_core.memory import VectorStore
+        store = VectorStore(self.tmp / "mem.sqlite3", client=FakeEmbedClient())
+        script = [_msg("ENCUT 已调到 520，任务完成。")]
+        events, _ = self.drive(script, memory=store)
+        self.assert_finished(events)
+        hits, reason = store.search("ENCUT", k=3)
+        self.assertTrue(hits, f"最终答复应入库（reason={reason}）")
+        self.assertEqual(hits[0]["kind"], "session_summary")
+        self.assertIn("520", hits[0]["text"])
+
+    def test_broken_memory_does_not_break_loop(self):
+        from _fixtures import FakeEmbedClient
+        from vasp_core.memory import VectorStore
+        store = VectorStore(self.tmp / "mem.sqlite3", client=FakeEmbedClient(fail=True))
+        script = [_msg("完成。")]
+        events, _ = self.drive(script, memory=store)
+        self.assert_finished(events)  # 入库失败静默，循环照常结束
 
 
 if __name__ == "__main__":

@@ -115,12 +115,57 @@ class UiConfig:
 
 
 @dataclass
+class AgentConfig:
+    """智能体循环的上下文预算（v4.5.0）。
+
+    【为什么要有预算】Ollama 默认 num_ctx≈4096 token 且**从头部截断**请求——
+        system 纪律和原任务最先被丢，模型就开始"忘记自己在干什么"（v4.4.x
+        实测故障）。压缩历史是唯一可靠的防线：每轮请求前估算体量，超过预算
+        就把旧的工具结果压成一行摘要（全文先进记忆库，可 search_history 找回）。
+    context_chars 的取值参考：qwen 中文约 1 token/字 + 思考模型还有 reasoning
+        开销，8000 字符 ≈ 6-8k token，在 Ollama 默认 4096 下仍偏紧但能活；
+        设了 OLLAMA_CONTEXT_LENGTH=16384 的机器可以放心调到 20000。
+    """
+
+    context_chars: int = 8000   # 每轮请求的上下文预算（字符），超过就压缩历史
+    keep_recent: int = 6        # 压缩时原样保留最近几个 assistant 轮（含其工具结果）
+
+
+@dataclass
+class MemoryConfig:
+    """embedding 记忆层（v4.5.0）：超长历史的"无损外存"。
+
+    原理：压缩丢掉的全文、历史算例摘要全部存进本地向量库（SQLite），
+    窗口按需检索——窗口有界、历史无限。也是后续"历史算例模块"的检索底座。
+    backend 两个都是 OpenAI 兼容 /v1/embeddings，同一套代码：
+      * "ollama"      ：本地 http://127.0.0.1:11434/v1（先 ollama pull bge-m3），
+                        数据不出本机，默认值；
+      * "siliconflow" ：https://api.siliconflow.cn/v1，BAAI/bge-m3 同型号同
+                        1024 维，换端点向量库不用重建——但**结构数据会出本机**，
+                        必须显式 confirm_remote=true 才启用（隐私按端点判定，
+                        与 llm.privacy 同一哲学）；
+      * "off"         ：关闭（压缩照常工作，只是丢掉的全文不入库）。
+    """
+
+    backend: str = "ollama"
+    model: str = "bge-m3"
+    base_url: str = ""            # 空 = 按 backend 推断默认端点
+    api_key_env: str = "SILICONFLOW_API_KEY"
+    api_key: str = ""             # 运行时注入：env > local.toml > 主 toml
+    confirm_remote: bool = False  # 远程端点必须显式 true：确认接受"数据出本机"
+    timeout: int = 30
+    top_k: int = 3                # search_history 默认返回条数
+
+
+@dataclass
 class Config:
     paths: PathsConfig = field(default_factory=PathsConfig)
     llm: LlmConfig = field(default_factory=LlmConfig)
     ui: UiConfig = field(default_factory=UiConfig)
     batch: BatchConfig = field(default_factory=BatchConfig)
     db: DbConfig = field(default_factory=DbConfig)
+    agent: AgentConfig = field(default_factory=AgentConfig)
+    memory: MemoryConfig = field(default_factory=MemoryConfig)
     root: Path = ROOT
     source_file: Path | None = None  # 实际读到的配置文件（None=全用默认）
 
@@ -164,6 +209,11 @@ def _env_override(cfg: Config) -> Config:
         cfg.db.mp_api = v.rstrip("/")
     if v := os.environ.get(cfg.db.mp_api_key_env):
         cfg.db.mp_api_key = v.strip()
+    # 记忆层：key 按配置的 env 名读取；VASP_PREP_MEMORY=off 可临时整体关闭
+    if v := os.environ.get(cfg.memory.api_key_env):
+        cfg.memory.api_key = v.strip()
+    if os.environ.get("VASP_PREP_MEMORY", "").lower() in ("off", "0", "false"):
+        cfg.memory.backend = "off"
     return cfg
 
 
@@ -200,6 +250,20 @@ def _apply_data(cfg: Config, data: dict) -> None:
     cfg.ui.host = str(ui.get("host", cfg.ui.host))
     cfg.ui.port = int(ui.get("port", cfg.ui.port))
     cfg.ui.auto_open = bool(ui.get("auto_open", cfg.ui.auto_open))
+
+    ag = data.get("agent", {})
+    cfg.agent.context_chars = int(ag.get("context_chars", cfg.agent.context_chars))
+    cfg.agent.keep_recent = int(ag.get("keep_recent", cfg.agent.keep_recent))
+
+    mm = data.get("memory", {})
+    cfg.memory.backend = str(mm.get("backend", cfg.memory.backend)).lower()
+    cfg.memory.model = str(mm.get("model", cfg.memory.model))
+    cfg.memory.base_url = str(mm.get("base_url", cfg.memory.base_url)).rstrip("/")
+    cfg.memory.api_key_env = str(mm.get("api_key_env", cfg.memory.api_key_env))
+    cfg.memory.api_key = str(mm.get("api_key", cfg.memory.api_key))
+    cfg.memory.confirm_remote = bool(mm.get("confirm_remote", cfg.memory.confirm_remote))
+    cfg.memory.timeout = int(mm.get("timeout", cfg.memory.timeout))
+    cfg.memory.top_k = int(mm.get("top_k", cfg.memory.top_k))
 
 
 def load(path: str | Path | None = None) -> Config:
@@ -334,4 +398,12 @@ def as_dict(cfg: Config) -> dict:
         "db": {"mp_api": cfg.db.mp_api,
                "mp_api_key_env": cfg.db.mp_api_key_env,
                "mp_api_key_set": bool(cfg.db.mp_api_key)},
+        "agent": {"context_chars": cfg.agent.context_chars,
+                  "keep_recent": cfg.agent.keep_recent},
+        # 记忆层同样永不输出 api_key；远程端点是否已确认也如实上报
+        "memory": {"backend": cfg.memory.backend, "model": cfg.memory.model,
+                   "base_url": cfg.memory.base_url,
+                   "api_key_set": bool(cfg.memory.api_key),
+                   "confirm_remote": cfg.memory.confirm_remote,
+                   "top_k": cfg.memory.top_k},
     }

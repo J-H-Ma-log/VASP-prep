@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""tools.py —— 给智能体调用的 16 个 VASP 前处理工具（工具层，不重复科学逻辑）。
+"""tools.py —— 给智能体调用的 17 个 VASP 前处理工具（工具层，不重复科学逻辑）。
 
 设计定位
 --------
@@ -15,7 +15,9 @@
     edit_kpoints / replace_file_text / validate_inputs / commit_job，
     直接编辑 `.tmp_agent/<会话>/workspace/` 里的暂存文件；
   * 观察与外围：workspace_status / read_structure / read_incar /
-    verify_run / submit_hint。
+    verify_run / submit_hint；
+  * 记忆检索（v4.5.0）：search_history——语义检索记忆库（本会话被压缩的
+    历史全文、历史算例摘要），治"复读机式重读同一文件"。
 
 安全边界（硬约束）
 ----------------------
@@ -112,10 +114,11 @@ __all__ = [
     "commit_job",
 ]
 
-# 工具层自己的临时落点：只允许工作区下 .tmp_build/tool_test（任务硬约束）。
-# 为什么不用 tempfile.gettempdir()：用户要求所有测试/临时产物留在一个可清理的位置，
-# 系统临时目录散落文件既难审计，也可能在受限环境里不可写。
-TMP_ROOT = Path(__file__).resolve().parents[2] / ".tmp_build" / "tool_test"
+# 工具层自己的临时落点：仓库内 .tmp_build/tool_test。
+# v4.5.0：从仓库外（parents[2]/.tmp_build）挪进仓库——受限环境/沙箱常常写不了
+# 仓库外路径，整层工具会在 scratch 上全灭；.tmp_build/ 已在 .gitignore 里，
+# 系统临时目录散落文件既难审计，也可能在受限环境里不可写，故仍不用 gettempdir()。
+TMP_ROOT = Path(__file__).resolve().parents[1] / ".tmp_build" / "tool_test"
 
 _MAX_READ_BYTES = 5 * 1024 * 1024  # 单文件读取上限：POSCAR/INCAR 正常不超过几百 KB
 
@@ -436,7 +439,10 @@ def workspace_status(args: dict) -> dict:
         raise ToolError("not-a-directory", f"工作区不是目录：{root}", field="workspace")
 
     max_depth = int(args.get("max_depth", 2))
-    max_entries = int(args.get("max_entries", 200))
+    # v4.5.0：默认条目从 200 砍到 24——本地小模型的上下文容不下几百条路径，
+    # 全量盘点会把 system+任务挤出窗口（v4.4.x 实测单次 5.9KB）。需要更多
+    # 路径时模型自己传 max_entries，主动权在调用方。
+    max_entries = int(args.get("max_entries", 24))
 
     # 跳过版本库/缓存/本工具自己的临时区：它们又大又与当前任务无关。
     skip_dirs = {".git", ".hg", ".svn", "__pycache__", ".tmp_build", ".tmp_nl",
@@ -495,7 +501,9 @@ def workspace_status(args: dict) -> dict:
         },
         "cluster_defaults": dict(CLUSTER_DEFAULTS),
         "tools_version": __version__,
-        "note": "路径均为绝对路径；读结构用 read_structure，校验配方用 validate_recipe。",
+        "note": ("路径均为绝对路径；读结构用 read_structure，校验配方用 validate_recipe。"
+                 + ("路径只列出了前 24 条（防上下文爆仓）；要更多传 max_entries=200。"
+                    if truncated else "")),
     }
 
 
@@ -547,7 +555,9 @@ def read_structure(args: dict) -> dict:
     path = _require_file(args["path"])
     st = read_poscar(path)
     summary = st.summary()
-    max_atoms = int(args.get("max_atoms", 20))
+    # v4.5.0：默认只回前 8 个原子（原 20）——结构骨架（元素/晶格/约束模式）
+    # 才是改 INCAR/操作要用的信息；逐原子明细按需加大 max_atoms。
+    max_atoms = int(args.get("max_atoms", 8))
 
     # VASP4 没有元素行，atom_species() 会抛错；这里退化成"未知元素"，仍然给出坐标，
     # 让模型能读到结构，同时在 notes 里明确提示不能做元素相关判断。
@@ -1138,6 +1148,31 @@ def commit_job(args: dict, ctx: dict | None = None) -> dict:
             "changed_files": ws.changed_files()}
 
 
+def search_history(args: dict, ctx: dict | None = None) -> dict:
+    """语义检索记忆库（v4.5.0）：找回被压缩的历史全文 / 历史算例摘要。
+
+    ctx["memory"] 由调用方注入 memory.VectorStore（智能体循环负责）；
+    没有注入（MCP 宿主 / backend=off）时返回 no-memory——模型会退回
+    "重新读文件"的老路，功能缺失但绝不报错中断。
+    """
+    store = (ctx or {}).get("memory") if isinstance(ctx, dict) else None
+    if store is None:
+        raise ToolError("no-memory",
+                        "记忆层未启用（[memory].backend='off' 或宿主未注入记忆库）："
+                        "改为重新读取所需文件，或在 vasp-prep.toml 配置 [memory] 后端")
+    query = str(args["query"])
+    k = int(args.get("k", 3))
+    kinds_raw = args.get("kind")
+    kinds = [str(x) for x in kinds_raw] if isinstance(kinds_raw, list) else None
+    hits, reason = store.search(query, k=k, kinds=kinds)
+    if reason:
+        return {"query": query, "hits": [], "total": 0, "note": reason}
+    return {"query": query, "hits": hits, "total": len(hits),
+            "note": ("按语义相关度排序（score 越大越相关）；kind=case 是历史算例摘要"
+                     "（meta.dir 是算例目录），kind=tool_result 是本会话更早的工具"
+                     "结果全文，kind=session_summary 是既往会话的任务与结论")}
+
+
 # ---------------------------------------------------------------------------
 # 工具注册表 + OpenAI/MCP 两种 schema 视图
 # ---------------------------------------------------------------------------
@@ -1185,8 +1220,9 @@ _register(
                       "description": "要盘点的目录（默认当前目录）"},
         "max_depth": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2,
                       "description": "递归深度（默认 2）"},
-        "max_entries": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200,
-                        "description": "最多列出的文件数（默认 200）"},
+        "max_entries": {"type": "integer", "minimum": 1, "maximum": 500, "default": 24,
+                        "description": "最多列出的文件数（默认 24，防上下文爆仓；"
+                                       "需要更多传大值，如 200）"},
     }),
     workspace_status,
     mutating=False,
@@ -1198,8 +1234,8 @@ _register(
     "配方里的 index 一律 1 基，与本工具 index 一致。",
     _schema({
         "path": {"type": "string", "minLength": 1, "description": "POSCAR/CONTCAR 文件路径"},
-        "max_atoms": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 20,
-                      "description": "返回多少个原子的明细（默认 20）"},
+        "max_atoms": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 8,
+                      "description": "返回多少个原子的明细（默认 8；要看全原子再传大值）"},
     }, ["path"]),
     read_structure,
     mutating=False,
@@ -1430,6 +1466,25 @@ _register(
     }, ["out_dir", "confirm"]),
     commit_job,
     mutating=True,
+)
+
+_register(
+    "search_history",
+    "语义检索记忆库（只读）：找回本会话被压缩掉的工具结果全文，或搜索历史算例"
+    "（runs/、batches/ 里每个算例的构成/INCAR 键/K 点摘要）。"
+    "要回答『之前那个 IVDW=20 的算例用了什么 ENCUT』这类问题时用它，"
+    "不要靠反复重读文件。",
+    _schema({
+        "query": {"type": "string", "minLength": 1, "maxLength": 500,
+                  "description": "检索词（自然语言即可，如 'MoS2 扩胞 IVDW'）"},
+        "k": {"type": "integer", "minimum": 1, "maximum": 8, "default": 3,
+              "description": "返回条数（默认 3）"},
+        "kind": {"type": "array", "items": {"type": "string",
+                 "enum": ["case", "tool_result", "session_summary", "note"]},
+                 "description": "可选：限定检索类别"},
+    }, ["query"]),
+    search_history,
+    mutating=False,
 )
 
 

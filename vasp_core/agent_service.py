@@ -9,7 +9,18 @@
 * status(after_seq)：取事件增量 + 暂存文件 diff（网页轮询画时间线）；
 * stop()：只设标志位，循环在下一次检查点（每轮开始/每个工具前）自行退出；
 * write(name)：用户点「写入」后把暂存文件落成 runs/<名称>/（新目录，
-  绝不覆盖），并生成 agent_report.md。
+  绝不覆盖），并生成 agent_report.md；
+* resume(session_id, instruction, cfg)（v4.5.0）：写入后**会话不终结**——
+  用户可以说"现在把顶层旋转 60°"，同一暂存区继续跑下一阶段，
+  实现"扩胞一个结果 + 旋转另一个结果"的多阶段任务（多次写入）。
+
+多结果工作流（v4.5.0）
+----------------------
+一个会话 = 一个暂存工作区，可以多轮"改→写入→继续改→再写入"：
+running → pending_write/done →（write，状态回 done，written_dirs 追加）
+→（resume，带前情摘要与新指令）→ running → ……
+每次写入都落在独立的新目录，互不覆盖；历史全文进记忆库
+（memory.VectorStore，cfg.memory 配置），resume 的前情摘要由此更稳。
 
 安全边界
 --------
@@ -22,12 +33,13 @@
 
 会话状态
 --------
-running（循环进行中）→ pending_write（有变更等写入）/ done（无变更）
-→ written；异常进入 error；用户停止进入 stopped。
+running（循环进行中）→ pending_write（有变更等写入）/ done（无变更或已写入）
+→ 可 resume 回 running；异常进入 error；用户停止进入 stopped。
 """
 
 from __future__ import annotations
 
+import json
 import threading
 import shutil
 import uuid
@@ -39,10 +51,12 @@ from .agent import AgentError, TraceWriter, run_agent
 from .config import Config, ROOT
 from .errors import FileConflict, InputError, PrepError, StructureError
 from .llm import probe as llm_probe
+from .memory import open_store
 from .workspace import (Workspace, commit as ws_commit,
                         create as workspace_create)
 
-__all__ = ["AgentServiceError", "start", "status", "stop", "write", "current_session"]
+__all__ = ["AgentServiceError", "start", "status", "stop", "write", "resume",
+           "current_session"]
 
 _MAX_EVENTS = 1000        # 事件缓冲上限（正常会话几十个事件，超限截断最旧的）
 _NAME_MAX = 60            # 与 webui._clean_run_name 同规则
@@ -63,11 +77,11 @@ class AgentSession:
     model: str
     workspace: Workspace
     trace: TraceWriter
-    state: str = "running"          # running/pending_write/done/written/stopped/error
+    state: str = "running"          # running/pending_write/done/stopped/error
     events: list[dict] = field(default_factory=list)
     final_text: str | None = None
     error: str | None = None
-    written_to: str | None = None
+    written_dirs: list[dict] = field(default_factory=list)  # v4.5.0：多次写入的记录
     cancel: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
     started_at: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
@@ -105,7 +119,7 @@ class AgentSession:
             "finished_at": self.finished_at,
             "final_text": self.final_text,
             "error": self.error,
-            "written_to": self.written_to,
+            "written_dirs": self.written_dirs,
             "workspace_dir": str(self.workspace.dir),
             "changed_files": changed,
             "events": self.events_after(after_seq),
@@ -152,15 +166,24 @@ def _sweep_old_sessions(keep_dir: Path) -> None:
 
 
 def _run_loop(session: AgentSession, *, base_url: str, api_key: str | None,
-              model: str, ctx: dict, max_turns: int) -> None:
-    """线程主体：消费 run_agent 事件流；失败转 state，绝不抛出线程。"""
+              model: str, ctx: dict, max_turns: int, task: str | None = None,
+              seed_summary: str | None = None, memory=None,
+              context_chars: int = 8000, keep_recent: int = 6) -> None:
+    """线程主体：消费 run_agent 事件流；失败转 state，绝不抛出线程。
+
+    task 缺省用会话原始任务；resume 时传"新指令（含原始任务回指）"。
+    seed_summary 是续会话的前情（上一阶段做过了什么），交给 run_agent
+    注入，防止模型重复已完成的步骤。
+    """
     try:
         for ev in run_agent(base_url=base_url, api_key=api_key, model=model,
-                            task=session.task, max_turns=max_turns,
+                            task=task or session.task, max_turns=max_turns,
                             yes_write=False,           # 网页会话：模型永远不能直接写盘
                             timeout=180.0, trace=session.trace, ctx=ctx,
                             run_label=1,
-                            cancel_check=session.cancel.is_set):
+                            cancel_check=session.cancel.is_set,
+                            context_chars=context_chars, keep_recent=keep_recent,
+                            memory=memory, seed_summary=seed_summary):
             session.push(ev)
             if ev.get("event") == "final":
                 session.final_text = ev.get("text")
@@ -177,6 +200,28 @@ def _run_loop(session: AgentSession, *, base_url: str, api_key: str | None,
     finally:
         session.finished_at = datetime.now().isoformat(timespec="seconds")
         session.trace.close()
+
+
+def _seed_from_events(session: AgentSession) -> str:
+    """从事件流抽一份"前情摘要"：每个工具调用一行 + 最终答复，给 resume 注入。"""
+    lines: list[str] = []
+    for ev in session.events:
+        kind = ev.get("event")
+        if kind == "tool_call":
+            args_brief = json.dumps(ev.get("args"), ensure_ascii=False)[:120]
+            lines.append(f"- 调用 {ev.get('name')}({args_brief})")
+        elif kind == "tool_result":
+            mark = "成功" if ev.get("ok") else "失败"
+            lines.append(f"- {ev.get('name')} → {mark}")
+    if session.final_text:
+        ft = " ".join(str(session.final_text).split())
+        lines.append(f"- 上一阶段结论：{ft[:200]}")
+    if session.written_dirs:
+        for w in session.written_dirs:
+            lines.append(f"- 已写入：{w['out_dir']}")
+    if not lines:
+        return "（无；这是本会话的第一段）"
+    return "\n".join(lines[:60])
 
 
 def start(source: str, task: str, cfg: Config, *, max_turns: int = 16) -> dict:
@@ -204,14 +249,20 @@ def start(source: str, task: str, cfg: Config, *, max_turns: int = 16) -> dict:
         trace = TraceWriter(ws.dir / "agent_trace.jsonl")
         session = AgentSession(id=session_id, source=Path(source).resolve(),
                                task=task, model=model, workspace=ws, trace=trace)
-        ctx = {"workspace": ws,
+        # 记忆层（v4.5.0）：按 [memory] 配置打开；后端不可用时拿到降级库
+        # （client=None），循环照常、只是没有入库/检索。
+        memory = open_store(cfg.memory) if cfg.memory.backend != "off" else None
+        ctx = {"workspace": ws, "session_id": session_id,
+               "memory": memory,
                "meta": {"task": task, "model": model,
                         "finished_at": ""}}   # 结束时由线程回填
         thread = threading.Thread(
             target=_run_loop,
             kwargs=dict(session=session, base_url=cfg.llm.base_url,
                         api_key=cfg.llm.api_key or None, model=model, ctx=ctx,
-                        max_turns=max_turns),
+                        max_turns=max_turns, memory=memory,
+                        context_chars=cfg.agent.context_chars,
+                        keep_recent=cfg.agent.keep_recent),
             name=f"agent-{session_id}", daemon=True)
         session.thread = thread
         _SESSION = session
@@ -244,7 +295,11 @@ def stop(session_id: str | None = None) -> dict:
 
 
 def write(session_id: str, name: str, cfg: Config) -> dict:
-    """把暂存文件落成 runs/<名称>/（新目录，绝不覆盖）；只有用户点「写入」走这里。"""
+    """把暂存文件落成 runs/<名称>/（新目录，绝不覆盖）；只有用户点「写入」走这里。
+
+    v4.5.0：写入不再终结会话——状态回到 done，written_dirs 追加记录；
+    用户可以继续 resume 改下一阶段，实现"扩胞一份 + 旋转一份"多结果。
+    """
     session = _SESSION
     if session is None:
         raise AgentServiceError("没有可写入的会话")
@@ -252,9 +307,6 @@ def write(session_id: str, name: str, cfg: Config) -> dict:
         raise AgentServiceError("会话已更新，请刷新页面后重试")
     if session.state == "running":
         raise AgentServiceError("会话还在运行，等它结束（或先停止）再写入")
-    if session.state == "written":
-        raise AgentServiceError(f"这个会话已经写入过：{session.written_to}；"
-                                "要再写一份请开新会话")
     cleaned = _clean_run_name(name)
     if not cleaned:
         raise AgentServiceError("输出名称不能为空（不能全是特殊字符）")
@@ -266,7 +318,66 @@ def write(session_id: str, name: str, cfg: Config) -> dict:
     from .tools import _agent_report  # 复用会话报告构造（含最新校验结果）
     written = ws_commit(session.workspace, out_dir,
                         report=_agent_report(session.workspace, meta))
-    session.written_to = str(out_dir)
-    session.state = "written"
-    session.push({"event": "written", "out_dir": str(out_dir), "files": written})
-    return {"session_id": session.id, "written": written, "out_dir": str(out_dir)}
+    session.written_dirs.append({"out_dir": str(out_dir), "files": written,
+                                 "ts": datetime.now().isoformat(timespec="seconds")})
+    session.state = "done"
+    session.push({"event": "written", "out_dir": str(out_dir),
+                  "files": written, "written_count": len(session.written_dirs)})
+    return {"session_id": session.id, "written": written, "out_dir": str(out_dir),
+            "written_count": len(session.written_dirs),
+            "hint": "会话未结束：可继续输入新要求（如旋转 60°）后再写入下一个结果"}
+
+
+def resume(session_id: str, instruction: str, cfg: Config) -> dict:
+    """续接同一会话：同一暂存区跑下一阶段（v4.5.0 多结果工作流的核心）。
+
+    前情摘要从事件流抽取（做过哪些工具调用 + 上一阶段结论 + 已写入目录），
+    新指令成为本轮任务；模型在同一暂存区继续编辑，写入时落新目录。
+    """
+    session = _SESSION
+    if session is None:
+        raise AgentServiceError("没有可续接的会话")
+    if session_id != session.id:
+        raise AgentServiceError("会话已更新，无法续接旧会话")
+    if session.state == "running":
+        if session.thread is not None and session.thread.is_alive():
+            raise AgentServiceError("会话还在运行，等它结束（或先停止）再续接")
+    if session.state in ("error", "stopped"):
+        raise AgentServiceError(f"会话已结束（{session.state}）；请开新会话")
+    instruction = (instruction or "").strip()
+    if not instruction:
+        raise AgentServiceError("续接指令不能为空：告诉智能体下一阶段做什么"
+                                "（如「把顶层旋转 60° 再产出一个结果」）")
+    with _LOCK:
+        if session.thread is not None and session.thread.is_alive():
+            raise AgentServiceError("会话线程仍在运行，无法续接")
+        session.cancel.clear()          # 上次 stop 的标志位要清掉才能再跑
+        session.final_text = None
+        session.error = None
+        session.finished_at = None
+        session.state = "running"
+        task = f"{instruction}\n（这是同一会话的下一阶段；原始任务：{session.task}）"
+        memory = _session_memory(session, cfg)
+        ctx = {"workspace": session.workspace, "session_id": session.id,
+               "memory": memory,
+               "meta": {"task": session.task, "model": session.model,
+                        "finished_at": ""}}
+        thread = threading.Thread(
+            target=_run_loop,
+            kwargs=dict(session=session, base_url=cfg.llm.base_url,
+                        api_key=cfg.llm.api_key or None, model=session.model,
+                        ctx=ctx, max_turns=16, task=task,
+                        seed_summary=_seed_from_events(session), memory=memory,
+                        context_chars=cfg.agent.context_chars,
+                        keep_recent=cfg.agent.keep_recent),
+            name=f"agent-{session.id}-resume", daemon=True)
+        session.thread = thread
+        thread.start()
+        return session.to_dict(include_diffs=False)
+
+
+def _session_memory(session: AgentSession, cfg: Config):
+    """续接时重建记忆库连接（start 里创建的不跨线程保存；open_store 有缓存）。"""
+    if cfg.memory.backend == "off":
+        return None
+    return open_store(cfg.memory)

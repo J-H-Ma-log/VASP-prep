@@ -22,7 +22,8 @@
                              → 层间旋转（结构化面板，不经自然语言理解）
     POST /api/agent/start  {source, task} → 开智能体会话（后台线程跑循环）
     POST /api/agent/stop   {session_id} → 请求停止（下一个检查点生效）
-    POST /api/agent/write  {session_id, name} → 用户点「写入」后落盘 runs/<名称>/
+    POST /api/agent/write  {session_id, name, confirm} → 用户点「写入」后落盘 runs/<名称>/
+    POST /api/agent/resume {session_id, instruction} → 续接同一会话（v4.5.0 多结果）
     POST /api/llm/model    {model} → 切换模型（存 local.toml + 立即生效）
     POST /api/write        {job_id, confirm:true} → 真正写入输出目录
     错误统一返回 {"ok": false, "error": "..."}，网页上直接显示。
@@ -221,7 +222,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/4.4.1"
+    server_version = "vasp-prep/4.5.0"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -556,6 +557,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, **out})
             if path == "/api/agent/write":
                 # 会话落盘：只走这一条路（用户点按钮）；模型调 commit_job 会被循环拦截。
+                # v4.5.0：写入不再终结会话——可继续输入新要求后写入下一个结果。
                 sid = str(data.get("session_id") or "").strip()
                 name = str(data.get("name") or "").strip()
                 if not data.get("confirm"):
@@ -563,6 +565,15 @@ class Handler(BaseHTTPRequestHandler):
                 with _PREP_LOCK:
                     out = agent_service.write(sid, name, CFG)
                 return self._json(200, {"ok": True, **out})
+            if path == "/api/agent/resume":
+                # 续接同一会话（v4.5.0）：同一暂存区跑下一阶段，实现多结果工作流。
+                sid = str(data.get("session_id") or "").strip()
+                instruction = str(data.get("instruction") or "").strip()
+                if not instruction:
+                    raise PrepError("请写一句续接指令，例如「把顶层旋转 60° 再产出一个结果」")
+                with _PREP_LOCK:
+                    session = agent_service.resume(sid, instruction, CFG)
+                return self._json(200, {"ok": True, "session": session})
             if path == "/api/llm/model":
                 # 切换模型：写 local.toml（重启仍生效）+ 改内存 CFG（立即生效）。
                 # 存完顺手探活，把"端点没有这个模型"当场告诉用户，而不是等任务失败。

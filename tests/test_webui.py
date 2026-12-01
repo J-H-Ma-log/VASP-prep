@@ -594,8 +594,25 @@ class TestWeb(unittest.TestCase):
                       (out_dir / "INCAR").read_text(encoding="utf-8"))
 
         snap = json.loads(self._get("/api/agent/status?after=0")[1])
-        self.assertEqual(snap["state"], "written")
-        self.assertEqual(snap["written_to"], str(out_dir))
+        # v4.5.0：写入不再终结会话——状态回 done，written_dirs 记录每个结果
+        self.assertEqual(snap["state"], "done")
+        self.assertEqual(snap["written_dirs"][0]["out_dir"], str(out_dir))
+        self.assertEqual(sorted(Path(f).name for f in snap["written_dirs"][0]["files"]),
+                         ["INCAR", "POSCAR", "agent_report.md"])
+        # 写入后仍可续接：resume 是多结果工作流的关键入口
+        status, data = self._post("/api/agent/resume", {
+            "session_id": sid, "instruction": "把顶层旋转 60° 再产出一个结果"})
+        self.assertEqual(status, 200)
+        snap = json.loads(self._get("/api/agent/status?after=0")[1])
+        # 假循环瞬时跑完：resume 返回时可能已经结束
+        self.assertIn(snap["state"], ("running", "pending_write"))
+
+    def test_agent_resume_requires_instruction(self):
+        with mock.patch.object(webui.agent_service, "_SESSION", None):
+            status, data = self._post("/api/agent/resume",
+                                      {"session_id": "none", "instruction": ""})
+        self.assertEqual(status, 400)
+        self.assertIn("续接指令", data["error"])
 
     def test_agent_write_requires_confirm(self):
         with mock.patch.object(webui.agent_service, "_SESSION", None):

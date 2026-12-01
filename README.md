@@ -561,7 +561,7 @@ key 只用于请求头，不会写进 `SOURCE.json`。
   author  = {Ma, Junhao},
   title   = {vasp-prep: 自然语言驱动的 VASP 前处理工具},
   year    = {2026},
-  version = {4.4.1},
+  version = {4.5.0},
   url     = {https://github.com/J-H-Ma-log/vasp-prep},
   note    = {MIT License}
 }
@@ -719,3 +719,61 @@ python -m vasp_core.agent --source 材料目录 --task "..." --yes-write  # 允�
   可见；远程端点自动降为摘要级别。
 - 会话 trace 写进暂存区的 `agent_trace.jsonl`，可回放；写入永远创建
   **新目录**，绝不覆盖。
+
+---
+
+## 20. 记忆与历史（v4.5.0，长任务不再"失忆"）
+
+v4.4.0 实测暴露的问题：任务做到后半段，对话越滚越长，本地小模型（默认
+上下文只有 4096）**从头部静默截断**，把系统纪律和最初的任务一起丢掉——
+模型开始反复读同一个文件、最后答非所问。v4.5.0 用四道防线解决：
+
+### 20.1 上下文预算管理
+
+`[agent] context_chars`（默认 8000）：每轮请求前检查对话体积，超限就把
+**旧轮次压缩成一行摘要**（丢掉的全文不丢——存进记忆库，需要时用
+`search_history` 找回），保留系统提示、任务重述和最近几轮原文。
+`[agent] keep_recent`（默认 6）控制保留多少轮。压缩时时间线会显示一条
+notice，工具结果的截断阈值不变（6000 字符）。
+
+### 20.2 重复调用去重
+
+同一工具 + 同参数 + 中间没有写过暂存文件 → 直接返回"与第 N 轮相同"
+和上次结果的开头 400 字符，不再烧上下文；一旦有写入（纪元变化）立即放行。
+
+### 20.3 embedding 记忆库（历史算例模块的地基）
+
+- 端点：默认本地 Ollama（`http://127.0.0.1:11434/v1`，模型 `bge-m3`）；
+  也可配 SiliconFlow 等远程端点——**远程必须显式 `[memory].confirm_remote=true`
+  并配 API key**（文本会出网，宁可多拦一道）。
+- 存储：纯标准库 sqlite3（`.memory/memory.sqlite3`），向量余弦检索，
+  文本哈希去重；embedding 失败只降级不报错（智能体照常工作）。
+- 智能体接入：压缩时丢掉的全文自动入库；新增工具 `search_history`
+  （找早前信息或翻历史算例）；会话结束时任务+答复入库。
+- 索引历史算例：`python -m vasp_core.memory index` 扫 `runs/` 与 `batches/`
+  下每个含 POSCAR 的目录，把"构成/晶格/INCAR 键/目录"提一条摘要入库
+  ——这就是后续历史算例模块的地基；`search|stats|probe|clear` 子命令见
+  `docs/记忆与历史.md`。
+
+### 20.4 多结果会话
+
+写入不再终结会话：点「写入」落一个 `runs/<名称>/`，会话回到待命状态，
+继续输入"把顶层旋转 60°"→ 再写入第二个结果。一个会话可以产出任意多个
+算例目录（`written_dirs` 在会话状态里可见），正对滑移铁电"一个结构衍生
+一族堆叠构型"的工作流。
+
+### 20.5 配置一览
+
+```toml
+[agent]
+context_chars = 8000   # 对话预算（字符）；超限自动压缩
+keep_recent = 6        # 压缩时保留最近几轮
+
+[memory]
+backend = "ollama"     # ollama / siliconflow / off
+model = "bge-m3"       # 两边同为 1024 维，切换不需要重建库
+base_url = ""          # 留空按 backend 推断
+confirm_remote = false # 远程端点必须显式确认知情
+api_key_env = "SILICONFLOW_API_KEY"
+top_k = 3
+```

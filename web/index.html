@@ -534,6 +534,15 @@
       <button id="btnAgentWrite" class="ok" disabled>写入输出目录</button>
     </div>
     <div class="hint" id="agentStatusLine">模型用页头下拉里选的那个；端点不支持工具调用时会自动降级为 JSON 动作协议。</div>
+
+    <label>继续这个会话（写入后可以接着改，产出下一个结果）</label>
+    <div class="picker">
+      <input id="agentResumeInput" type="text" disabled
+             placeholder="例：把顶层旋转 60°，再产出一个结果">
+      <button id="btnAgentResume" type="button" disabled>继续执行</button>
+    </div>
+    <div class="hint">写入不会结束会话：点「继续执行」后智能体在<strong>同一个暂存副本</strong>上接着做
+      ——比如先扩胞写入一份，再旋转写入另一份。每个结果换一个输出名称；它做过的步骤会作为前情带进下一阶段。</div>
   </section>
 
   <section style="display:grid; gap:14px;">
@@ -1559,7 +1568,8 @@ function agentEventLine(ev) {
     case "done":
       return {cls: "lv-ok", text: ev.state === "pending_write" ? "会话结束：有变更等待写入" : "会话结束：暂存无变化"};
     case "written":
-      return {cls: "lv-ok", text: "已写入：" + ev.out_dir};
+      return {cls: "lv-ok", text: "已写入（第 " + (ev.written_count || 1) +
+        " 个结果）：" + ev.out_dir};
     default:
       return null;
   }
@@ -1614,21 +1624,28 @@ function renderAgentDiffs(diffs) {
 
 function renderAgentSession(s) {
   const stMap = {running: "运行中…", stopping: "正在停止…", pending_write: "有变更等待写入",
-                 done: "结束（无变更）", written: "已写入", stopped: "已停止", error: "出错"};
+                 done: "结束（暂存保留，可继续或写入）", stopped: "已停止", error: "出错"};
   const rows = [
     ["状态", stMap[s.state] || s.state || "?"],
     ["模型", s.model || ""],
     ["会话", s.id || ""],
     ["变更文件", (s.changed_files || []).join("、") || "（无）"],
   ];
-  if (s.written_to) rows.push(["写入位置", s.written_to]);
+  if ((s.written_dirs || []).length) {
+    rows.push(["已写入 " + s.written_dirs.length + " 个结果",
+               s.written_dirs.map((w) => w.out_dir).join("；")]);
+  }
   if (s.error) rows.push(["错误", s.error]);
   $("agentSummary").innerHTML = rows.map(([k, v]) => `<b>${k}</b><span>${v}</span>`).join("");
   $("agentFinal").textContent = s.final_text ? "最终答复：" + s.final_text : "";
-  const canWrite = s.state && s.state !== "running" && s.state !== "written"
+  const canWrite = s.state && s.state !== "running" && s.state !== "stopping"
     && (s.changed_files || []).length > 0;
   $("btnAgentWrite").disabled = !canWrite;
   $("btnAgentStop").disabled = s.state !== "running";
+  // 续会话：done / pending_write 都可以继续（写入后接着做下一步）
+  const canResume = s.state === "done" || s.state === "pending_write";
+  $("agentResumeInput").disabled = !canResume;
+  $("btnAgentResume").disabled = !canResume;
 }
 
 function agentPoll() {
@@ -1642,11 +1659,12 @@ function agentPoll() {
       if (agentTimer) { clearInterval(agentTimer); agentTimer = null; }
       $("btnAgentRun").disabled = false;
       const msg = {
-        pending_write: "会话结束：看一眼 diff，没问题就点「写入输出目录」。",
-        done: "会话结束，暂存没有变化。",
+        pending_write: "这一段结束了：看一眼 diff，没问题就点「写入输出目录」；写入后还能继续输入新要求。",
+        done: (s.written_dirs || []).length
+          ? "会话暂停在「无新变更」状态：可以直接「继续执行」下一步，或重新开始。"
+          : "会话结束，暂存没有变化。",
         stopped: "已停止（已做的修改还在暂存里，可以写入，也可以重新开始）。",
         error: "会话出错：" + (s.error || "") + "。",
-        written: "已写入 " + (s.written_to || "") + "。",
       }[s.state] || s.state;
       $("agentStatusLine").textContent = msg;
     }
@@ -1662,6 +1680,8 @@ $("btnAgentRun").onclick = async () => {
   $("btnAgentRun").disabled = true;
   $("btnAgentWrite").disabled = true;
   $("btnAgentStop").disabled = false;
+  $("agentResumeInput").disabled = true;
+  $("btnAgentResume").disabled = true;
   $("agentTimeline").innerHTML = "";
   agentLastSeq = 0; agentSession = null;
   $("agentTabs").innerHTML = "";
@@ -1705,12 +1725,46 @@ $("btnAgentWrite").onclick = async () => {
       body: JSON.stringify({session_id: agentSession.session_id,
                             name: $("agentOutName").value.trim(), confirm: true})});
     $("agentStatusLine").textContent = "已写入：" + d.out_dir +
-      "（" + (d.written || []).join("、") + "）";
+      "（" + (d.written || []).join("、") + "）。" + (d.hint || "");
+    if (d.written_count > 1) {
+      // 多结果工作流：下一个结果换个名字，提醒用户别覆盖
+      $("agentOutName").value = "";
+    }
     agentPoll();
   } catch (e) {
     showError("写入失败：\n" + e.message);
     btn.disabled = false;
     $("agentStatusLine").textContent = "写入失败，暂存未动。";
+  }
+};
+
+$("btnAgentResume").onclick = async () => {
+  if (!agentSession) return;
+  showError("");
+  const instruction = $("agentResumeInput").value.trim();
+  if (!instruction) { showError("先写一句续接指令，例如「把顶层旋转 60° 再产出一个结果」。"); return; }
+  const btn = $("btnAgentResume");
+  btn.disabled = true;
+  $("agentResumeInput").disabled = true;
+  $("btnAgentWrite").disabled = true;
+  $("btnAgentStop").disabled = false;
+  $("btnAgentRun").disabled = true;
+  $("agentStatusLine").textContent = "正在续接会话（同一暂存副本，接着做）…";
+  try {
+    await api("/api/agent/resume", {method: "POST",
+      body: JSON.stringify({session_id: agentSession.session_id, instruction})});
+    $("agentResumeInput").value = "";
+    // 时间线不清空：上一段的记录保留，新事件接着追加
+    if (agentTimer) clearInterval(agentTimer);
+    agentTimer = setInterval(agentPoll, 1500);
+    agentPoll();
+  } catch (e) {
+    showError("续接失败：\n" + e.message);
+    btn.disabled = false;
+    $("agentResumeInput").disabled = false;
+    $("btnAgentStop").disabled = true;
+    $("btnAgentRun").disabled = false;
+    $("agentStatusLine").textContent = "续接失败。";
   }
 };
 

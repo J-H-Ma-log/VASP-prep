@@ -15,6 +15,7 @@ cache/
 .tmp_build/
 .tmp_agent/
 agent_trace.jsonl
+.memory/
 
 # 测试临时目录（每次跑测试都会新建/删除，不进版本库）
 tests/_tmp/

@@ -1,8 +1,70 @@
-# 版本历史（v1 → v4.4.1）
+# 版本历史（v1 → v4.5.0）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v4.5.0 — 上下文预算、embedding 记忆与多结果会话（2026-12-01）
+
+**背景**：v4.4.1 实测长任务（"扩胞一份，再旋转 60° 一份"）只产出一个
+结果且最终答非所问。从 trace（会话 20261201-183231-428b8b）确诊三重
+根因：① 12 轮对话 ~30KB（约 1 万 token）远超 Ollama 默认上下文，从头部
+静默截断，系统纪律与最初任务被丢掉；② 模型跑去反复读历史目录
+`runs/MoS2-IVDW-2/POSCAR`（系统提示没有告知暂存区路径），单次结果
+4.4–5.9KB；③ `agent_service.write()` 在 `written` 终态拒绝二次写入——
+一个会话只能产出一个结果，多结果在网页流程里结构上不可能。
+
+**新增**（`vasp_core/memory.py`，纯标准库 sqlite3 + urllib）
+
+- embedding 记忆库：`VectorStore`（docs 表 + float32 向量 BLOB + 纯 Python
+  余弦检索 + 文本哈希去重 + 批量整批原子）；`EmbeddingClient`（OpenAI
+  兼容 /v1/embeddings，批量 32）；`resolve_endpoint` 隐私门（远程端点必须
+  `confirm_remote=true` 且有 API key；解析失败当远程）；`open_store` 永不
+  抛——端点不可用返回降级库，绝不拖垮智能体。
+- 内置端点：Ollama 本地（默认 `bge-m3`，1024 维）与 SiliconFlow，配置切换；
+  `index_runs` 扫 `runs/`+`batches/` 每个含 POSCAR 的目录提摘要入库
+  （kind=case，哈希去重，坏文件跳过）——历史算例模块的地基。
+- CLI `python -m vasp_core.memory index|search|stats|probe|clear`。
+- 配置 `[agent]`（context_chars=8000 / keep_recent=6）与 `[memory]`
+  （backend/model/base_url/confirm_remote/api_key_env/top_k）。
+
+**修改**
+
+- `agent.py`：上下文预算管理（超限把旧轮次压成一行摘要，assistant 块为
+  压缩边界；丢掉的全文进记忆库）；同名同参工具调用去重（写盘后纪元变化
+  放行）；系统提示注入暂存区路径并禁止翻 runs/ 旧文件；新工具
+  `search_history`（共 17 个）；会话答复入库；`--context-chars /
+  --keep-recent / --no-memory`。
+- `agent_service.py`：**写入不再终结会话**（written_to → written_dirs 列表，
+  状态回 done）；`resume(session_id, instruction)` 续接同一暂存区跑下一
+  阶段，前情摘要自动从事件流抽取；`start` 装配记忆层。
+- `webui.py`：新路由 `POST /api/agent/resume`；版本 4.5.0。
+- `web/index.html`：智能体页签新增续接输入框与"已写入 N 个结果"显示，
+  写入后可直接继续执行下一步。
+- `tools.py`：`workspace_status` 默认 24 条（原 200）、`read_structure`
+  默认 max_atoms 8（原 20）——工具结果瘦身；新增 `search_history`。
+- `vasp_mcp/server.py` selftest 工具数 8 → 17（修复 selftest 假失败）；
+  `tools.py` 暂存目录从仓库外 `.tmp_build` 移到仓库内（Windows 沙箱/
+  受限环境写不了仓库外的问题，与测试同步修正）。
+- `config.py`：`AgentConfig` / `MemoryConfig` / 环境变量覆盖
+  （`VASP_PREP_MEMORY=off` 一键整关）。
+
+**修复**
+
+- 事件层去重桩只带了 `result` 键，网页看到 `dedup=null`——事件补
+  `dedup`/`note` 字段。
+- 压缩 notice 文案歧义；无记忆层时明确"丢弃的全文不保留"。
+
+**验证**
+
+- 新增 `tests.test_memory` 22 项（隐私门四拒两放、客户端失败指引、库的
+  入库/去重/降级/过滤/统计、index_runs）；`test_agent_session` 增至 35 项
+  （压缩/去重/记忆钩子 10 项）；`test_webui` 39 项（resume 续接与多次
+  写入端到端）；`test_agent_tools` 26 项、`test_agent_service` 17 项随
+  17 工具与多结果语义更新。
+- 全量 394 项：除 test_db 3 项既有失败（本机已配 MP key，"无 key 应报错"
+  断言不再成立）与 test_tools 沙箱写入仓库外目录的既有错误外，无新增
+  失败；v4.5.0 顺带把 test_tools 的 31 个仓库外写入错误修复归零。
 
 ## v4.4.1 — 智能体空响应容错（2026-12-01）
 

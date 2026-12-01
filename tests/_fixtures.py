@@ -76,3 +76,40 @@ class Base(unittest.TestCase):
         d.mkdir(parents=True, exist_ok=True)
         (d / "POSCAR").write_text(MOS2_POSCAR, encoding="utf-8")
         return d
+
+
+class FakeEmbedClient:
+    """假 embedding 后端：词袋式确定性向量（不联网，向量维度 16）。
+
+    向量构造：对固定词表逐词命中 +1，其余维度为 0——两个文本的相似度
+    完全由共同词决定，测试里"搜什么就命中什么"可预测。
+    """
+
+    DIM = 16
+    VOCAB = ("encut", "incar", "poscar", "mos2", "旋转", "平移", "真空",
+             "kpoints", "晶格", "层间", "顶层", "扩胞", "slab", " stacking",
+             "能量", "收敛")
+
+    def __init__(self, fail: bool = False):
+        self.fail = fail
+        self.calls = 0
+        self.model = "fake-bge-m3"   # VectorStore.stats() 会读 client.model
+
+    def embed(self, texts):
+        self.calls += 1
+        if self.fail:
+            from vasp_core.memory import MemoryUnavailable
+            raise MemoryUnavailable("fake 后端故意失败")
+        vecs = []
+        for t in texts:
+            v = [0.0] * self.DIM
+            low = t.lower()
+            for i, w in enumerate(self.VOCAB):
+                if w.lower() in low:
+                    v[i] = 1.0
+            vecs.append(v)
+        return vecs
+
+    def probe(self):
+        return {"dims": self.DIM, "latency_ms": 0.1}
+

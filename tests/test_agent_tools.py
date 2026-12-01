@@ -48,8 +48,9 @@ class ToolsBase(unittest.TestCase):
 
 class TestRegistry(ToolsBase):
 
-    def test_16_tools_registered(self):
-        self.assertEqual(len(TOOLS), 16)
+    def test_17_tools_registered(self):
+        # v4.5.0：8 智能体流 + search_history = 9，加 8 配方流 = 17
+        self.assertEqual(len(TOOLS), 17)
 
     def test_staging_tools_flagged(self):
         staging = {n for n, t in TOOLS.items() if t["staging"]}
@@ -60,7 +61,8 @@ class TestRegistry(ToolsBase):
         ctx_tools = {n for n, t in TOOLS.items() if t["takes_ctx"]}
         self.assertEqual(ctx_tools, {
             "read_file", "read_kpoints", "apply_ops", "edit_incar",
-            "edit_kpoints", "replace_file_text", "validate_inputs", "commit_job"})
+            "edit_kpoints", "replace_file_text", "validate_inputs",
+            "commit_job", "search_history"})
 
 
 class TestNoSession(ToolsBase):

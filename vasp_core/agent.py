@@ -4,9 +4,10 @@
 
 它做什么
 --------
-把一个自然语言任务交给模型，模型可以调用 vasp_core.tools 里的 16 个工具
-（读结构 / 读 INCAR / 读 KPOINTS / 提配方 / 校验 / 写算例 / 施加结构操作 /
-编辑 INCAR / 编辑 KPOINTS / 整文替换 / 会话校验 / 落盘 / 核验结果 / 提交提示）。
+把一个自然语言任务交给模型，模型可以调用 vasp_core.tools 里的 17 个工具
+（读结构 / 读 INCAR / 读 KPOINTS / 读文件 / 提配方 / 校验 / 写算例 /
+施加结构操作 / 编辑 INCAR / 编辑 KPOINTS / 整文替换 / 会话校验 / 落盘 /
+核验结果 / 提交提示 / 检索记忆）。
 循环完全用标准库 urllib 实现，不依赖 openai SDK，方便离线环境部署。
 
 两种工作模式（v4.4.0）
@@ -16,11 +17,21 @@
   {"action": 名字, "args": {...}} 或 {"final": "答复"}。
   降级条件：首次带 tools 的请求收到 HTTP 4xx（本地小模型网关的常见表现）。
 
+上下文预算与记忆（v4.5.0）
+--------------------------
+本地小模型的窗口小，且 Ollama 默认 num_ctx≈4096 从**头部**截断请求——
+system 纪律和原任务最先被丢，模型就开始"忘记自己在干什么"。防线三层：
+1. 压缩：每轮请求前估算体量，超过 context_chars（默认 8000 字符）就把
+   旧历史压成一行摘要，原样保留 system + 任务重述 + 最近 keep_recent 轮；
+2. 记忆：压缩丢掉的全文先存进 memory.py 的向量库（可 search_history 找回）；
+3. 去重：同名同参数且状态未变的只读调用直接返回"与第 N 轮相同"的桩，
+   杜绝复读机式 read_structure 刷爆上下文。
+
 事件化循环
 ----------
 run_agent() 是生成器，逐个产出事件（turn_start / model_text / tool_call /
-tool_result / mode_fallback / final），CLI 只取最终答复，网页把事件流实时
-画成时间线——同一条循环，两种消费方式，绝不出现两套循环。
+tool_result / mode_fallback / notice / final），CLI 只取最终答复，网页把
+事件流实时画成时间线——同一条循环，两种消费方式，绝不出现两套循环。
 
 智能体模式（--source）
 ----------------------
@@ -35,6 +46,7 @@ commit_job 这些会话工具才可用；不传时这些工具会返回 no-sessi
   confirm=true（两道闸）；apply_ops 等四个"暂存写"工具只改 .tmp_agent 副本。
 * 本程序没有任何提交作业的代码路径；submit_hint 只返回命令文本。
 * 模型不可达/返回格式错误时直接报错退出，**绝不伪造工具结果或最终答案**。
+* 记忆层（embedding 后端）挂掉只降级：压缩照常、检索返回空——绝不拖垮循环。
 
 退出码
 ------
@@ -67,7 +79,9 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .config import load as config_load
 from .errors import InputError, PrepError, StructureError
+from .memory import VectorStore, open_store
 from .tools import TOOLS, dispatch, tool_specs_openai
 from .workspace import create as workspace_create
 
@@ -97,6 +111,8 @@ SYSTEM_PROMPT = """你是 VASP 前处理助手，负责把用户的中文需求�
 7. verify_run 核验已有结果；submit_hint 只给出 --dry-run 命令文本，
    绝不自动提交作业，也不要声称已经提交。
 8. 所有数值以工具结果为准；工具失败就如实说明失败原因，绝不编造结果或路径。
+9. 同一个文件/路径不要反复读：需要更早的信息或找历史算例时用 search_history
+   （语义检索记忆库，含本会话被压缩的历史与 runs/、batches/ 里的算例摘要）。
 
 回复使用中文，简洁、分点，明确区分"文件里记录的 / 程序计算的 / 你的推断"。"""
 
@@ -290,6 +306,77 @@ def _ctx_chars(messages: list[dict]) -> int:
     return sum(len(str(m.get("content") or "")) for m in messages)
 
 
+def _turn_boundary(messages: list[dict], keep_recent: int) -> int | None:
+    """找压缩边界：返回保留尾段的起始下标；没什么可压时返回 None。
+
+    一个 assistant 消息和它后面的所有 tool 结果是**不可拆的块**——只留半截
+    会被 API 直接拒绝（tool 消息必须有前置 tool_calls）。所以边界必须落在
+    assistant 块的开头：从尾部数 keep_recent 个 assistant 块，边界 =
+    最先保留的那个 assistant 的下标。
+    """
+    idxs = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
+    if len(idxs) <= max(1, keep_recent):
+        return None
+    return idxs[-max(1, keep_recent)]
+
+
+def _compact_messages(messages: list[dict], *, task: str, keep_recent: int,
+                      memory: Any, session_id: str) -> tuple[list[dict], int, list[str]]:
+    """把预算外的旧历史压成一条"任务重述+历史摘要"消息，返回 (新消息表, 丢弃条数, 摘要行)。
+
+    丢掉的工具结果全文先 remember 进记忆库（失败只降级，绝不抛）——
+    窗口里有界的是摘要，无限的是外存；模型需要时用 search_history 找回。
+    """
+    start = _turn_boundary(messages, keep_recent)
+    if start is None:
+        return messages, 0, []
+    # tools 模式的 tool 消息只带 tool_call_id：先建 id→工具名 的映射再摘要
+    call_names: dict[Any, str] = {}
+    for m in messages[:start]:
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            call_names[tc.get("id")] = fn.get("name") or "?"
+    lines: list[str] = []
+    docs: list[str] = []
+    for i, m in enumerate(messages[1:start], start=1):
+        role = m.get("role")
+        content = str(m.get("content") or "")
+        if role == "assistant":
+            names = [(tc.get("function") or {}).get("name") or "?"
+                     for tc in (m.get("tool_calls") or [])]
+            head = content.strip().replace("\n", " ")[:80]
+            if names:
+                lines.append(f"- 模型调用工具：{', '.join(names)}"
+                             + (f"（说明：{head}）" if head else ""))
+            elif head:
+                lines.append(f"- 模型说：{head}")
+        elif role == "tool":
+            name = call_names.get(m.get("tool_call_id"), "?")
+            lines.append(f"- 工具 {name} 返回：{content.strip()[:100]}")
+            docs.append(content)
+        elif role == "user":
+            if content.startswith("【前情摘要】") or content.startswith("【任务重述】"):
+                continue  # 上一轮压缩/续会话的载体，本条摘要已承载其信息
+            head = content.strip().replace("\n", " ")[:80]
+            if head:
+                lines.append(f"- 注入消息：{head}")
+    mem_note = ""
+    if memory is not None and docs:
+        try:
+            r = memory.remember_many(docs, kind="tool_result", session=session_id,
+                                     meta={"compact": True})
+            mem_note = (f"（{r['stored_count']}/{len(docs)} 条全文已存入记忆库，"
+                        "可用 search_history 检索）")
+        except Exception as exc:  # noqa: BLE001 - 记忆层故障绝不拖垮压缩
+            mem_note = f"（全文入库失败：{exc}）"
+    summary = (f"【任务重述】原任务：{task}\n\n【历史摘要】以下是更早步骤的一行摘要"
+               f"{mem_note}：\n" + "\n".join(lines[:40]))
+    if len(lines) > 40:
+        summary += f"\n…（共 {len(lines)} 条，只显示前 40 条）"
+    new_messages = [messages[0], {"role": "user", "content": summary}] + messages[start:]
+    return new_messages, start - 1, lines
+
+
 def _empty_diagnosis(base_url: str, messages: list[dict],
                      finish_reason: str | None, reasoning: str | None,
                      turn: int) -> str:
@@ -361,7 +448,9 @@ def _extract_action(text: str) -> dict | None:
 def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
               max_turns: int, yes_write: bool, timeout: float,
               trace: TraceWriter | None = None, ctx: dict | None = None,
-              run_label: int = 0, cancel_check: Any = None):
+              run_label: int = 0, cancel_check: Any = None,
+              context_chars: int = 8000, keep_recent: int = 6,
+              memory: Any = None, seed_summary: str | None = None):
     """事件化智能体循环（生成器）：CLI 与网页共用同一条循环。
 
     产出事件（dict）：
@@ -375,19 +464,51 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
       {"event": "final", "text": ...}                        # 收尾
     失败抛 AgentError。cancel_check 是无参函数，返回 True 表示用户要求停止。
     容错：模型空响应先提醒重试（连续 3 次带完整诊断停止）；单条工具结果
-    超过 6000 字符截中间保留头尾；上下文总量超过 30000 字符发 WARN。
+    超过 6000 字符截中间保留头尾；上下文超过 context_chars 压缩历史
+    （全文进记忆库，可用 search_history 检索）；同名同参数且状态未变的
+    只读工具调用直接返回"与第 N 轮相同"的桩。
+    memory 是 memory.VectorStore（可为 None=关闭）；seed_summary 用于续会话
+    （把上一阶段的结论作为前情注入，避免模型重复已完成的步骤）。
     """
     if not 1 <= max_turns <= 50:
         raise AgentError("max_turns 必须在 1–50 之间")
+    if context_chars < 1000:
+        raise AgentError("context_chars 至少 1000（太小会每轮都在压缩）")
+    if not 2 <= keep_recent <= 20:
+        raise AgentError("keep_recent 必须在 2–20 之间")
+
+    # 工作区路径感知（v4.5.0）：system prompt 明确告知暂存区位置与纪律，
+    # 防止模型迷路去读 runs/、batches/ 里的旧文件（v4.4.x 实测故障）。
+    sys_text = SYSTEM_PROMPT
+    ws = (ctx or {}).get("workspace")
+    if ws is not None:
+        sys_text += (
+            f"\n\n【本次会话】暂存工作区：{ws.dir}\n"
+            f"你的所有修改都在这个目录（POSCAR/INCAR/KPOINTS 副本）；"
+            f"源目录 {ws.source} 从头到尾只读。\n"
+            "要了解你改过的文件的当前状态，用 workspace_status / read_file / "
+            "read_structure（暂存 POSCAR 的绝对路径就是上面的目录）；"
+            "不要去读 runs/、batches/ 或源目录里的旧文件来了解改动——"
+            "那是历史算例，与本会话无关。")
+
     messages: list[dict] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": sys_text},
         {"role": "user", "content": task},
     ]
+    if seed_summary:
+        messages.append({"role": "user", "content":
+                         f"【前情摘要】此前阶段已完成：\n{seed_summary}\n"
+                         "请接着完成本次要求，不要重复已完成的步骤。"})
+    session_id = str((ctx or {}).get("session_id", ""))
     tool_specs = tool_specs_openai()
     mode = "tools"
     json_failures = 0
     empty_strikes = 0
     ctx_warned = False
+    # 去重账本：key = 工具名|参数|状态纪元。暂存写成功会推进纪元，
+    # 之后的"同参数读"会真正重跑（状态变了结果才会变）。
+    seen: dict[str, tuple[int, Any]] = {}
+    epoch = 0
 
     def _stopped() -> bool:
         try:
@@ -395,14 +516,44 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
         except Exception:  # noqa: BLE001 - 取消钩子坏了不能拖垮主循环
             return False
 
+    def _remember_final(text: str) -> None:
+        """把"任务+最终答复"存进记忆库（跨会话检索用）；失败静默降级。"""
+        if memory is None:
+            return
+        try:
+            memory.remember(f"任务：{task}\n最终答复：{text}",
+                            kind="session_summary", session=session_id,
+                            meta={"task": task[:200]})
+        except Exception:  # noqa: BLE001
+            pass
+
     for turn in range(1, max_turns + 1):
         if _stopped():
             raise AgentError("已按用户要求停止", exit_code=EXIT_USAGE)
+        # 上下文预算（v4.5.0）：超过就压缩——丢旧工具结果全文（先入记忆库），
+        # 保 system + 任务重述 + 最近 keep_recent 轮。放在请求前，
+        # 保证每轮发出去的体量有界，本地小模型不再被"从头部截断"。
+        if _ctx_chars(messages) > context_chars:
+            messages, dropped, _lines = _compact_messages(
+                messages, task=task, keep_recent=keep_recent,
+                memory=memory, session_id=session_id)
+            if dropped:
+                note = (f"上下文超过预算 {context_chars} 字符：已把 {dropped} 条"
+                        "更早的历史压缩成摘要，最近几轮原样保留")
+                if memory is not None:
+                    note += "；被压缩的全文已存入记忆库，需要时用 search_history 检索"
+                else:
+                    note += "（记忆层未启用，丢弃的全文不保留）"
+                print(f"[run {run_label}][ctx] {note}", flush=True)
+                yield {"event": "notice", "turn": turn, "level": "warn",
+                       "message": note}
         if trace:
             trace.log("request", turn=turn, url=_chat_url(base_url), model=model,
-                      n_messages=len(messages), mode=mode)
+                      n_messages=len(messages), mode=mode,
+                      ctx_chars=_ctx_chars(messages))
         print(f"[run {run_label}][turn {turn}] -> 请求模型"
-              f"（messages={len(messages)}，mode={mode}）", flush=True)
+              f"（messages={len(messages)}，mode={mode}，"
+              f"ctx≈{_ctx_chars(messages)} 字符）", flush=True)
         yield {"event": "turn_start", "turn": turn, "mode": mode}
 
         try:
@@ -480,6 +631,7 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
             action = _extract_action(content)
             if mode == "tools" and action is None:
                 # tools 模式下的普通最终答复
+                _remember_final(content)
                 yield {"event": "final", "text": content}
                 return
             if action is None or ("action" not in action and "final" not in action):
@@ -501,6 +653,7 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
                 text = str(action.get("final") or "").strip()
                 if not text:
                     raise AgentError("模型的 final 是空的", exit_code=EXIT_MODEL)
+                _remember_final(text)
                 yield {"event": "final", "text": text}
                 return
             pending.append((f"json_{turn}", str(action.get("action") or ""),
@@ -542,6 +695,25 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
                 else:
                     result = dispatch(name, args, ctx)
                 ok = bool(result.get("ok"))
+                # 去重与状态纪元（v4.5.0）：只读工具同名同参数且状态未变 →
+                # 直接回"与第 N 轮相同"的桩，杜绝复读机式读文件刷爆上下文；
+                # 暂存写成功推进纪元，之后同参数的读会真正重跑（状态变了）。
+                if ok and info is not None and not info.get("mutating"):
+                    dk = (f"{name}|"
+                          f"{json.dumps(args, ensure_ascii=False, sort_keys=True)}"
+                          f"|{epoch}")
+                    if dk in seen:
+                        prev_turn, prev_res = seen[dk]
+                        result = {"ok": True, "tool": name, "dedup": True,
+                                  "note": (f"与第 {prev_turn} 轮的同名同参数调用结果"
+                                           "完全相同（状态未变化）。如确需重读："
+                                           "改变参数，或先用其它工具修改状态。"),
+                                  "result_head": json.dumps(prev_res,
+                                                            ensure_ascii=False)[:400]}
+                    else:
+                        seen[dk] = (turn, result.get("result"))
+                if ok and info is not None and info.get("mutating") and info.get("staging"):
+                    epoch += 1
                 if trace:
                     trace.log("tool_result", turn=turn, tool=name, ok=ok,
                               mutating=bool((info or {}).get("mutating")),
@@ -560,7 +732,9 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
                                  "content": f"工具 {name} 返回：\n{result_json}"})
             yield {"event": "tool_result", "turn": turn, "id": call_id,
                    "name": name, "ok": bool(result.get("ok")),
-                   "result": result.get("result"), "error": result.get("error")}
+                   "result": result.get("result"), "error": result.get("error"),
+                   "dedup": bool(result.get("dedup")),
+                   "note": result.get("note")}
 
     raise AgentError(f"超过 --max-turns={max_turns} 仍未得到最终答复（已停止，避免无限循环）")
 
@@ -568,7 +742,9 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
 def run_once(*, base_url: str, api_key: str | None, model: str, task: str,
              max_turns: int, yes_write: bool, timeout: float, trace: TraceWriter,
              ctx: dict | None = None, run_label: int | None = None,
-             cancel_check: Any = None) -> str:
+             cancel_check: Any = None, context_chars: int = 8000,
+             keep_recent: int = 6, memory: VectorStore | None = None,
+             seed_summary: str | None = None) -> str:
     """跑完一次完整对话，返回模型最终文本；失败抛 AgentError。
 
     CLI 兼容入口：消费 run_agent 的事件流只取 final。网页用 run_agent
@@ -579,7 +755,9 @@ def run_once(*, base_url: str, api_key: str | None, model: str, task: str,
     for ev in run_agent(base_url=base_url, api_key=api_key, model=model,
                         task=task, max_turns=max_turns, yes_write=yes_write,
                         timeout=timeout, trace=trace, ctx=ctx,
-                        run_label=label, cancel_check=cancel_check):
+                        run_label=label, cancel_check=cancel_check,
+                        context_chars=context_chars, keep_recent=keep_recent,
+                        memory=memory, seed_summary=seed_summary):
         if ev.get("event") == "final":
             final = ev.get("text")
     if final is None:
@@ -619,6 +797,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="连续跑几次完整任务（1–10，默认 1；用于观察稳定性，首次失败即停）")
     parser.add_argument("--timeout", type=float, default=60.0,
                         help="单次 HTTP 请求超时秒数（默认 60）")
+    parser.add_argument("--context-chars", type=int, default=None,
+                        help="上下文预算（字符），超过压缩历史；默认取 [agent].context_chars")
+    parser.add_argument("--keep-recent", type=int, default=None,
+                        help="压缩时原样保留最近几个 assistant 轮；默认取 [agent].keep_recent")
+    parser.add_argument("--no-memory", action="store_true",
+                        help="关闭记忆层（默认按 [memory] 配置；backend=off 时本来就关）")
     parser.add_argument("--trace", default="agent_trace.jsonl",
                         help="trace JSONL 输出路径（默认当前目录 agent_trace.jsonl）")
     return parser
@@ -689,9 +873,29 @@ def main(argv: list[str] | None = None) -> int:
 
     trace_path = Path(args.trace).expanduser()
     trace = TraceWriter(trace_path)
+
+    # 上下文预算与记忆层（v4.5.0）：默认取 [agent]/[memory] 配置，
+    # 命令行可覆盖；记忆后端不可用时 open_store 返回降级库（client=None），
+    # 循环照常工作，只是没有检索/入库。
+    cfg = config_load()
+    context_chars = (args.context_chars if args.context_chars is not None
+                     else cfg.agent.context_chars)
+    keep_recent = (args.keep_recent if args.keep_recent is not None
+                   else cfg.agent.keep_recent)
+    if not 1000 <= context_chars <= 200000:
+        print(f"[错误] 上下文预算超出合理范围（1000–200000）：{context_chars}",
+              file=sys.stderr)
+        return EXIT_USAGE
+    memory: VectorStore | None = None
+    if not args.no_memory:
+        memory = open_store(cfg.memory)
+    mem_status = (f"memory={cfg.memory.backend}"
+                  + ("（降级：端点不可用，仅压缩不入库）" if memory and not memory.enabled else ""))
     print(f"[配置] model={model} base_url={_chat_url(base_url)} "
           f"max_turns={args.max_turns} runs={args.runs} yes_write={args.yes_write} "
           f"tools={len(TOOLS)} version={__version__}", flush=True)
+    print(f"[配置] ctx_budget={context_chars} keep_recent={keep_recent} {mem_status}",
+          flush=True)
     print(f"[配置] trace -> {trace_path}", flush=True)
 
     # 智能体模式：建暂存工作区（源目录只读），把工作区和任务元数据放进 ctx。
@@ -703,7 +907,7 @@ def main(argv: list[str] | None = None) -> int:
         except (InputError, StructureError, PrepError) as exc:
             print(f"[错误] 无法建立暂存工作区：{exc}", file=sys.stderr)
             return EXIT_USAGE
-        ctx = {"workspace": ws,
+        ctx = {"workspace": ws, "session_id": ws.session_id,
                "meta": {"task": task, "model": model,
                         "finished_at": datetime.now().isoformat(timespec="seconds")}}
         print(f"[配置] 智能体模式：源目录={ws.source} 暂存 -> {ws.dir}", flush=True)
@@ -712,13 +916,15 @@ def main(argv: list[str] | None = None) -> int:
         for run_index in range(1, args.runs + 1):
             trace.run_index = run_index
             trace.log("run_start", task=task, yes_write=args.yes_write,
-                      max_turns=args.max_turns, model=model)
+                      max_turns=args.max_turns, model=model,
+                      context_chars=context_chars, keep_recent=keep_recent)
             print(f"\n===== run {run_index}/{args.runs} =====", flush=True)
             try:
                 final = run_once(base_url=base_url, api_key=api_key, model=model,
                                  task=task, max_turns=args.max_turns,
                                  yes_write=args.yes_write, timeout=args.timeout,
-                                 trace=trace, ctx=ctx)
+                                 trace=trace, ctx=ctx, context_chars=context_chars,
+                                 keep_recent=keep_recent, memory=memory)
             except AgentError as exc:
                 trace.log("run_failed", run=run_index, error=exc.message,
                           exit_code=exc.exit_code)

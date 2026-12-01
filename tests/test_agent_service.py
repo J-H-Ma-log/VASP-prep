@@ -239,18 +239,27 @@ class TestWrite(ServiceBase):
         report = (out_dir / "agent_report.md").read_text(encoding="utf-8")
         self.assertIn("任务", report)
         s = agent_service.status()
-        self.assertEqual(s["state"], "written")
-        self.assertEqual(s["written_to"], str(out_dir))
+        # v4.5.0：写入不再终结会话——状态回到 done，可继续 resume
+        self.assertEqual(s["state"], "done")
+        self.assertEqual(len(s["written_dirs"]), 1)
+        self.assertEqual(s["written_dirs"][0]["out_dir"], str(out_dir))
         self.assertTrue(any(e["event"] == "written" for e in s["events"]))
 
-    def test_write_twice_rejected(self):
+    def test_write_twice_two_results(self):
+        """v4.5.0 多结果：写入后可再写（换输出名），written_dirs 累积两条。"""
         self.loop_edits_incar()
         s0 = agent_service.start(str(self.src), "任务", self.cfg)
         self.wait_state({"pending_write"})
-        agent_service.write(s0["session_id"], "agent_out2", self.cfg)
-        with self.assertRaises(PrepError) as cm:
-            agent_service.write(s0["session_id"], "agent_out2b", self.cfg)
-        self.assertIn("已经写入过", str(cm.exception))
+        out1 = agent_service.write(s0["session_id"], "agent_out2", self.cfg)
+        # 直接再写第二个结果（不必 resume：暂存副本未变，允许同构型落两个目录）
+        out2 = agent_service.write(s0["session_id"], "agent_out2b", self.cfg)
+        self.assertNotEqual(out1["out_dir"], out2["out_dir"])
+        s = agent_service.status()
+        self.assertEqual(s["state"], "done")
+        self.assertEqual(len(s["written_dirs"]), 2)
+        self.assertEqual(
+            {d["out_dir"] for d in s["written_dirs"]},
+            {out1["out_dir"], out2["out_dir"]})
 
     def test_write_conflicting_dir_rejected(self):
         self.loop_edits_incar()

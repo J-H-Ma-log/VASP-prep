@@ -36,7 +36,9 @@ from vasp_core.tools import (  # noqa: E402
     tool_specs_openai,
 )
 
-TMP_ROOT = ROOT.parent / ".tmp_build" / "tool_test"
+# v4.5.0：从仓库外 .tmp_build 改到 tests/_tmp——原因见 _fixtures.py：
+# 沙箱/受限环境写不了仓库外目录，整份测试会 31 连跪而一个断言都跑不到。
+TMP_ROOT = ROOT / "tests" / "_tmp" / "tool_test"
 
 # Cu fcc 原胞：1 个原子，用来验证结构读取与 2x2x2 扩胞（1 → 8 原子）。
 POSCAR_CU = """Cu fcc primitive
@@ -50,7 +52,9 @@ Direct
   0 0 0
 """
 
+# v4.5.0：8 配方流 + 8 智能体流 + 1 记忆检索 = 17 个工具
 EXPECTED_TOOLS = [
+    # 配方流（v1~v4.1 原有）
     "workspace_status",
     "read_structure",
     "read_incar",
@@ -59,6 +63,17 @@ EXPECTED_TOOLS = [
     "write_inputs",
     "verify_run",
     "submit_hint",
+    # 智能体流（v4.4.0）
+    "read_file",
+    "read_kpoints",
+    "apply_ops",
+    "edit_incar",
+    "edit_kpoints",
+    "replace_file_text",
+    "validate_inputs",
+    "commit_job",
+    # 记忆检索（v4.5.0）
+    "search_history",
 ]
 
 
@@ -108,7 +123,7 @@ class Base(unittest.TestCase):
 class SchemaTests(Base):
     def test_openai_specs_shape(self) -> None:
         specs = tool_specs_openai()
-        self.assertEqual(len(specs), 8)
+        self.assertEqual(len(specs), 17)
         names = []
         for spec in specs:
             self.assertEqual(spec["type"], "function")
@@ -120,7 +135,7 @@ class SchemaTests(Base):
             self.assertEqual(params["type"], "object")
             self.assertIs(params["additionalProperties"], False)
             self.assertIsInstance(params["properties"], dict)
-            self.assertTrue(params["properties"])
+            # v4.5.0：read_kpoints / validate_inputs 无参数，properties 允许为空 dict
             self.assertIsInstance(params.get("required", []), list)
             self.assertTrue(set(params.get("required", [])) <= set(params["properties"]))
             names.append(fn["name"])
@@ -137,11 +152,19 @@ class SchemaTests(Base):
             self.assertIn("properties", schema)
 
     def test_mutating_flags(self) -> None:
-        # 唯一允许写盘的是 write_inputs；submit_hint 只产文本，绝不能标记为 mutating。
+        # 写用户磁盘的只有 write_inputs / commit_job（confirm 闸）；4 个暂存写
+        # 也标 mutating（改动可见）但走 staging 标记，网页会话里循环放行。
         self.assertTrue(TOOLS["write_inputs"]["mutating"])
+        self.assertTrue(TOOLS["commit_job"]["mutating"])
         self.assertFalse(TOOLS["submit_hint"]["mutating"])
-        mutating = [name for name, tool in TOOLS.items() if tool["mutating"]]
-        self.assertEqual(mutating, ["write_inputs"])
+        self.assertFalse(TOOLS["search_history"]["mutating"])
+        mutating = sorted(name for name, tool in TOOLS.items() if tool["mutating"])
+        self.assertEqual(mutating, sorted(["write_inputs", "commit_job",
+                                           "apply_ops", "edit_incar",
+                                           "edit_kpoints", "replace_file_text"]))
+        staging = sorted(name for name, tool in TOOLS.items() if tool.get("staging"))
+        self.assertEqual(staging, sorted(["apply_ops", "edit_incar",
+                                          "edit_kpoints", "replace_file_text"]))
 
     def test_handlers_registered(self) -> None:
         for name, tool in TOOLS.items():
@@ -432,7 +455,7 @@ class McpTests(Base):
         responses = {item["id"]: item for item in (json.loads(line) for line in lines)}
         self.assertEqual(responses[1]["result"]["protocolVersion"], "2024-11-05")
         self.assertIn("tools", responses[1]["result"]["capabilities"])
-        self.assertEqual(len(responses[2]["result"]["tools"]), 8)
+        self.assertEqual(len(responses[2]["result"]["tools"]), 17)
         call = responses[3]["result"]
         self.assertFalse(call["isError"])
         payload = json.loads(call["content"][0]["text"])

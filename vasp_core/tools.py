@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""tools.py —— 给智能体调用的 8 个 VASP 前处理工具（工具层，不重复科学逻辑）。
+"""tools.py —— 给智能体调用的 16 个 VASP 前处理工具（工具层，不重复科学逻辑）。
 
 设计定位
 --------
@@ -9,13 +9,26 @@
 全部调用 vasp_core 已有函数，绝不在这里复制第二套物理逻辑——
 两套逻辑一旦漂移，模型看到的校验结果就会和 CLI 实际写盘结果不一致。
 
-安全边界（三条硬约束）
+工具分三组（v4.4.0 起）：
+  * 配方流（v1 起）：propose_recipe → validate_recipe → write_inputs；
+  * 智能体流（v4.4.0）：read_file / read_kpoints / apply_ops / edit_incar /
+    edit_kpoints / replace_file_text / validate_inputs / commit_job，
+    直接编辑 `.tmp_agent/<会话>/workspace/` 里的暂存文件；
+  * 观察与外围：workspace_status / read_structure / read_incar /
+    verify_run / submit_hint。
+
+安全边界（硬约束）
 ----------------------
-1. 写盘工具只有 write_inputs，它必须显式 `confirm=true`，且目标目录必须
-   此前不存在（绝不覆盖、绝不 --force）；POTCAR 只按 spec 记录，审计日志关闭。
-2. submit_hint 只生成 cluster 的 `--dry-run` 命令文本，**不导入 subprocess、
+1. 真正写用户磁盘的工具只有 write_inputs 和 commit_job：都必须显式
+   `confirm=true`，且目标目录必须此前不存在（绝不覆盖、绝不 --force）；
+   POTCAR 只按 spec 记录，审计日志关闭。
+2. apply_ops / edit_incar / edit_kpoints / replace_file_text 是"暂存写"：
+   只改智能体会话的暂存副本，源目录只读；它们需要调用方通过 dispatch
+   的 ctx 注入 Workspace，没有会话的宿主（如 MCP）调用会直接被拒
+   （no-session），不存在"绕过会话直接改用户文件"的入口。
+3. submit_hint 只生成 cluster 的 `--dry-run` 命令文本，**不导入 subprocess、
    不执行 ssh/scp/qsub**；"提交作业"永远由人来做。
-3. 其余 6 个工具只读；其中 validate_recipe 只会在工作区的
+4. 其余工具只读；其中 validate_recipe 只会在工作区的
    `.tmp_build/tool_test` 下写临时配方并立即清理，不碰用户目录。
 
 统一返回约定
@@ -30,6 +43,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import os
 import platform
@@ -61,6 +75,18 @@ from .verify import find_outputs
 from .verify import has_pymatgen
 from .verify import render_report as render_verify_report
 from .verify import verify_run as core_verify_run
+from .workspace import (  # 智能体流工具的后端（暂存工作区）
+    FILE_NAMES as WORKSPACE_FILE_NAMES,
+    Workspace,
+    apply_ops as ws_apply_ops,
+    commit as ws_commit,
+    edit_incar as ws_edit_incar,
+    edit_kpoints as ws_edit_kpoints,
+    parse_current_kpoints,
+    replace_text as ws_replace_text,
+    validate as ws_validate,
+)
+from .kpoints import parse_kpoints_text
 
 __all__ = [
     "ToolError",
@@ -76,6 +102,14 @@ __all__ = [
     "write_inputs",
     "verify_run",
     "submit_hint",
+    "read_file",
+    "read_kpoints",
+    "apply_ops",
+    "edit_incar",
+    "edit_kpoints",
+    "replace_file_text",
+    "validate_inputs",
+    "commit_job",
 ]
 
 # 工具层自己的临时落点：只允许工作区下 .tmp_build/tool_test（任务硬约束）。
@@ -920,6 +954,191 @@ def submit_hint(args: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 智能体流工具（v4.4.0）：直接编辑暂存工作区
+#
+# 这些 handler 都带 ctx 参数（dispatch 注入 {"workspace": Workspace,
+# "meta": {...}}）。为什么放在 tools.py 而不是新模块：工具的校验、错误形状、
+# OpenAI/MCP 两套 schema 都在本文件的注册表里，拆出去必然出现两套 dispatch。
+# ---------------------------------------------------------------------------
+
+def _ctx_workspace(ctx: dict | None) -> Workspace:
+    """从上下文取暂存工作区；没有会话就明确拒绝。
+
+    为什么不静默退化：没有工作区还继续执行，工具要么改错地方、要么
+    编造结果——两者都比一次清晰拒绝更危险。
+    """
+    if not isinstance(ctx, dict) or not isinstance(ctx.get("workspace"), Workspace):
+        raise ToolError(
+            "no-session",
+            "该工具只在智能体会话里可用（需要暂存工作区上下文）："
+            "CLI 用 python -m vasp_core.agent，网页用「智能体」页签")
+    return ctx["workspace"]
+
+
+def _agent_report(ws: Workspace, meta: dict) -> str:
+    """会话结束报告（写入算例目录 agent_report.md），回答"当时做了什么"。"""
+    data = ws_validate(ws)
+    lines: list[str] = [
+        "# 智能体会话报告", "",
+        f"- 会话：{ws.session_id}",
+        f"- 源目录：{ws.source}",
+        f"- 任务：{meta.get('task', '')}",
+        f"- 模型：{meta.get('model', '')}",
+        f"- 时间：{meta.get('finished_at', '')}",
+        "", "## 变更文件", "",
+    ]
+    lines += [f"- {name}" for name in ws.changed_files()] or ["- （无变化）"]
+    lines += ["", "## 校验", "",
+              f"- 结构：{data['structure'].get('natoms')} 原子"
+              f"（{''.join(data['structure'].get('species', []))}）"]
+    if data["issues"]:
+        for i in data["issues"]:
+            lines.append(f"- [{i['level']}] {i['code']}：{i['message']}")
+    else:
+        lines.append("- 无问题")
+    return "\n".join(lines) + "\n"
+
+
+def read_file(args: dict, ctx: dict | None = None) -> dict:
+    """读暂存文件原文（截断返回）；先读后改是智能体的基本纪律。"""
+    ws = _ctx_workspace(ctx)
+    name = args["name"]
+    max_chars = args.get("max_chars", 4000)
+    if not ws.has(name):
+        return {"name": name, "exists": False,
+                "hint": "文件不存在：INCAR/KPOINTS 可用 edit_incar/edit_kpoints 创建；"
+                        "POSCAR 在会话开始时一定存在"}
+    text = ws.read_text(name)
+    total = len(text)
+    result: dict[str, Any] = {"name": name, "exists": True, "chars": total,
+                              "text": text[:max_chars], "truncated": total > max_chars}
+    if result["truncated"]:
+        result["hint"] = (f"只显示前 {max_chars} 字符（共 {total}）："
+                          "结构建议改用 read_structure 看摘要；要全文请加大 max_chars")
+    return result
+
+
+def read_kpoints(args: dict, ctx: dict | None = None) -> dict:
+    """解析暂存 KPOINTS；没文件返回 exists=false，坏文件返回 parse_error。"""
+    ws = _ctx_workspace(ctx)
+    if not ws.has("KPOINTS"):
+        return {"exists": False,
+                "hint": "还没有 KPOINTS：可用 edit_kpoints 生成，"
+                        "或改用 INCAR 的 KSPACING（此时不要写 KPOINTS 文件）"}
+    text = ws.read_text("KPOINTS")
+    try:
+        kp = parse_kpoints_text(text, source="workspace/KPOINTS")
+    except StructureError as exc:
+        return {"exists": True, "parsed": False, "parse_error": str(exc),
+                "text_head": "\n".join(text.splitlines()[:40])}
+    return {"exists": True, "parsed": True, "kpoints": kp.as_dict()}
+
+
+def apply_ops(args: dict, ctx: dict | None = None) -> dict:
+    """对暂存 POSCAR 施加结构操作列表；全成功才写暂存，失败保持原样。"""
+    ws = _ctx_workspace(ctx)
+    log, before, after = ws_apply_ops(ws, args["ops"])
+    result: dict[str, Any] = {"ops_log": log, "before": before, "after": after,
+                              "changed_files": ws.changed_files()}
+    diff = ws.diff_for("POSCAR")
+    if diff:
+        result["diff_poscar"] = diff
+    return result
+
+
+def edit_incar(args: dict, ctx: dict | None = None) -> dict:
+    """键值级改暂存 INCAR；整批校验成功才写，返回变更+警告+diff。"""
+    ws = _ctx_workspace(ctx)
+    changes, warnings = ws_edit_incar(
+        ws, set_=args.get("set"), remove=args.get("remove"),
+        allow_dangerous=bool(args.get("allow_dangerous", False)))
+    result: dict[str, Any] = {"changes": changes, "warnings": warnings,
+                              "changed_files": ws.changed_files()}
+    diff = ws.diff_for("INCAR")
+    if diff:
+        result["diff_incar"] = diff
+    return result
+
+
+def edit_kpoints(args: dict, ctx: dict | None = None) -> dict:
+    """按结构化描述重写暂存 KPOINTS（与配方 kpoints 段同构）。"""
+    ws = _ctx_workspace(ctx)
+    info = ws_edit_kpoints(ws, args["kpoints"])
+    result: dict[str, Any] = {"kpoints": info["kpoints"],
+                              "changed_files": ws.changed_files()}
+    diff = ws.diff_for("KPOINTS")
+    if diff:
+        result["diff_kpoints"] = diff
+    return result
+
+
+def replace_file_text(args: dict, ctx: dict | None = None) -> dict:
+    """断路器工具：整文替换暂存文件；写入前过解析器校验。"""
+    ws = _ctx_workspace(ctx)
+    name = args["name"]
+    warnings = ws_replace_text(
+        ws, name, args["text"], reason=args["reason"],
+        allow_structure_change=bool(args.get("allow_structure_change", False)),
+        allow_dangerous=bool(args.get("allow_dangerous", False)))
+    result: dict[str, Any] = {"warnings": warnings,
+                              "changed_files": ws.changed_files()}
+    diff = ws.diff_for(name)
+    if diff:
+        result[f"diff_{name.lower()}"] = diff
+    return result
+
+
+def validate_inputs(args: dict, ctx: dict | None = None) -> dict:
+    """交叉校验暂存三文件；commit 前必须先过这一步。"""
+    ws = _ctx_workspace(ctx)
+    data = ws_validate(ws)
+    issues = data["issues"]
+    result: dict[str, Any] = {
+        "structure": data["structure"],
+        "issues": issues,
+        "changed_files": ws.changed_files(),
+        "verdict": ("有 ERROR，先修复再 commit"
+                    if any(i["level"] == "ERROR" for i in issues)
+                    else ("通过（有警告）" if issues else "通过")),
+    }
+    if data.get("kpoints") is not None:
+        result["kpoints"] = data["kpoints"]
+    diffs = {n: ws.diff_for(n) for n in WORKSPACE_FILE_NAMES}
+    diffs = {k: v for k, v in diffs.items() if v}
+    if diffs:
+        result["diffs"] = diffs
+    return result
+
+
+def commit_job(args: dict, ctx: dict | None = None) -> dict:
+    """暂存 → 全新算例目录；confirm 闸 + 路径安全检查。"""
+    _ctx_workspace(ctx)  # 没会话先拒绝
+    if not args.get("confirm"):
+        raise ToolError("write-not-confirmed",
+                        "commit_job 会写用户磁盘：必须 confirm=true"
+                        "（表示人已看过 validate_inputs 结果并同意）")
+    ws = _ctx_workspace(ctx)
+    out_text = str(args["out_dir"]).strip()
+    if not out_text or ".." in Path(out_text).parts:
+        raise ToolError("invalid-path",
+                        "out_dir 不合法：不能为空，也不能包含 ..（相对路径请写干净）")
+    dst = Path(out_text).expanduser()
+    try:
+        dst = dst.resolve()
+    except OSError as exc:
+        raise ToolError("invalid-path", f"out_dir 解析失败：{exc}") from exc
+    src = ws.source.resolve()
+    if dst == src or src in dst.parents:
+        raise ToolError("invalid-path",
+                        f"目标目录不能在源目录里：{dst}（源目录只读，输出请放新目录）")
+    meta = ctx.get("meta") if isinstance(ctx, dict) else None
+    report = _agent_report(ws, meta if isinstance(meta, dict) else {})
+    written = ws_commit(ws, dst, report=report)
+    return {"written": written, "out_dir": str(dst),
+            "changed_files": ws.changed_files()}
+
+
+# ---------------------------------------------------------------------------
 # 工具注册表 + OpenAI/MCP 两种 schema 视图
 # ---------------------------------------------------------------------------
 
@@ -937,14 +1156,22 @@ TOOLS: dict[str, dict] = {}
 
 
 def _register(name: str, description: str, parameters: dict,
-              handler: Callable[[dict], dict], *, mutating: bool) -> None:
-    """注册一个工具；注册表是 dispatch 与两种 schema 输出的唯一数据源。"""
+              handler: Callable[..., dict], *, mutating: bool,
+              staging: bool = False) -> None:
+    """注册一个工具；注册表是 dispatch 与两种 schema 输出的唯一数据源。
+
+    takes_ctx 在注册时算好：handler 是否接受第二个参数 ctx（智能体流工具
+    需要；老工具不收，避免 8 个旧签名被迫改动）。staging 标记"暂存写"：
+    只改 .tmp_agent 副本，agent 循环不把它当真正的写盘闸。
+    """
     TOOLS[name] = {
         "name": name,
         "description": description,
         "parameters": parameters,
         "handler": handler,
         "mutating": mutating,
+        "staging": staging,
+        "takes_ctx": len(inspect.signature(handler).parameters) >= 2,
     }
 
 
@@ -1079,6 +1306,132 @@ _register(
     mutating=False,
 )
 
+# ---- 智能体流（v4.4.0）：暂存工作区上的读/改/验/写 ----
+
+_register(
+    "read_file",
+    "读暂存工作区里的 POSCAR/INCAR/KPOINTS 原文（只读，默认 4000 字符，上限 20000）。"
+    "先读后改：编辑前用它确认当前内容与格式。",
+    _schema({
+        "name": {"type": "string", "enum": ["POSCAR", "INCAR", "KPOINTS"],
+                 "description": "要读的文件名"},
+        "max_chars": {"type": "integer", "minimum": 200, "maximum": 20000, "default": 4000,
+                      "description": "返回正文的字符数上限"},
+    }, ["name"]),
+    read_file,
+    mutating=False,
+)
+
+_register(
+    "read_kpoints",
+    "解析暂存 KPOINTS（只读）：返回模式/网格/段结构。没文件返回 exists=false；"
+    "解析失败返回 parse_error 与原文前 40 行，方便定位坏在哪。",
+    _schema({}),
+    read_kpoints,
+    mutating=False,
+)
+
+_register(
+    "apply_ops",
+    "对暂存 POSCAR 施加结构操作列表（只改暂存副本，源目录不动）。"
+    "op 名与配方一致：supercell/substitute/substitute_all/vacancy/add_atom/strain/"
+    "vacuum/fix_atoms/reorder_species/translate/wrap/shift_layer/rotate_layer。"
+    "所有 op 一起成功才写暂存；任何一个失败，暂存保持原样。",
+    _schema({
+        "ops": {"type": "array", "minItems": 1, "maxItems": 24,
+                "items": {"type": "object"},
+                "description": "操作列表，如 [{\"op\":\"supercell\",\"scaling\":[2,2,1]}]"
+                               "或 [{\"op\":\"shift_layer\",\"layers\":\"top\",\"shift\":[0.5,0]}]"},
+    }, ["ops"]),
+    apply_ops,
+    mutating=True,
+    staging=True,
+)
+
+_register(
+    "edit_incar",
+    "改暂存 INCAR 的键值（只改暂存副本）：set 写键、remove 删键。"
+    "常用键严格类型校验；未知键放行但警告（VASP 只警告并忽略）；"
+    "危险键（DFT+U/NELECT/泛函类）默认拒绝，需要 allow_dangerous=true。"
+    "整批校验：有一个键不合法就全部不写。",
+    _schema({
+        "set": {"type": "object",
+                "description": "要写的键值，如 {\"ENCUT\": 520, \"EDIFFG\": -0.02}"},
+        "remove": {"type": "array", "maxItems": 50,
+                   "items": {"type": "string", "minLength": 1},
+                   "description": "要删除的键名列表，如 [\"LWAVE\"]"},
+        "allow_dangerous": {"type": "boolean", "default": False,
+                            "description": "允许写危险键（写错不报错但结果物理上不可信）"},
+    }),
+    edit_incar,
+    mutating=True,
+    staging=True,
+)
+
+_register(
+    "edit_kpoints",
+    "重写暂存 KPOINTS（只改暂存副本）：与配方 kpoints 段完全同构——"
+    "gamma/mp 用 mesh，line 用 segments，explicit 用 points。",
+    _schema({
+        "kpoints": {"type": "object",
+                    "description": "如 {\"mode\":\"gamma\",\"mesh\":[3,3,1]}；"
+                                   "line 模式 {\"mode\":\"line\",\"segments\":"
+                                   "[{\"from\":[0,0,0],\"to\":[0.5,0,0],\"points\":20}]}"},
+    }, ["kpoints"]),
+    edit_kpoints,
+    mutating=True,
+    staging=True,
+)
+
+_register(
+    "replace_file_text",
+    "断路器工具：整体替换暂存里的某个文件（只改暂存副本）。"
+    "结构化工具（apply_ops/edit_incar/edit_kpoints）能做的事不要用它。"
+    "写入前做解析校验：POSCAR 必须能解析且元素/个数构成不变（变化需 "
+    "allow_structure_change=true），INCAR/KPOINTS 必须能解析。"
+    "reason 必填，会写进会话记录。",
+    _schema({
+        "name": {"type": "string", "enum": ["POSCAR", "INCAR", "KPOINTS"],
+                 "description": "要替换的文件名"},
+        "text": {"type": "string", "minLength": 1, "maxLength": 400000,
+                 "description": "完整的文件新内容"},
+        "reason": {"type": "string", "minLength": 3, "maxLength": 500,
+                   "description": "一句话说明为什么需要整文替换"},
+        "allow_structure_change": {"type": "boolean", "default": False,
+                                   "description": "允许改变原子构成（换元素请改用 substitute）"},
+        "allow_dangerous": {"type": "boolean", "default": False,
+                            "description": "允许 INCAR 含危险键"},
+    }, ["name", "text", "reason"]),
+    replace_file_text,
+    mutating=True,
+    staging=True,
+)
+
+_register(
+    "validate_inputs",
+    "交叉校验暂存的三个文件（只读）：结构摘要、INCAR 一致性（KSPACING 与 KPOINTS "
+    "互斥、MAGMOM 个数等）、K 点网格合理性、危险键/未知键提醒。"
+    "commit_job 之前必须先跑这一步并把结果转述给用户。",
+    _schema({}),
+    validate_inputs,
+    mutating=False,
+)
+
+_register(
+    "commit_job",
+    "把暂存文件写成全新算例目录（会写用户磁盘！）：目标目录必须不存在，"
+    "自动生成 agent_report.md。网页会话里这一步由用户点「写入」按钮完成，"
+    "模型在网页会话里不要调用它（会被拒绝）。",
+    _schema({
+        "out_dir": {"type": "string", "minLength": 1, "maxLength": 500,
+                    "description": "新的输出目录（必须不存在；不能在源目录里）"},
+        "confirm": {"type": "boolean",
+                    "description": "必须为 true：表示人已看过 validate_inputs 结果并同意写盘"},
+    }, ["out_dir", "confirm"]),
+    commit_job,
+    mutating=True,
+)
+
 
 def tool_specs_openai() -> list[dict]:
     """OpenAI /chat/completions 的 tools 数组（函数调用格式）。
@@ -1134,7 +1487,7 @@ def _failure(name: str, code: str, message: str, *, field: str | None = None,
     }
 
 
-def dispatch(name: str, args: dict | None = None) -> dict:
+def dispatch(name: str, args: dict | None = None, ctx: dict | None = None) -> dict:
     """校验并执行一个工具；任何情况下都返回 dict，不抛异常。
 
     做什么：查表 → 校验参数 → 调 handler → 捕获 ToolError/PrepError/未知异常。
@@ -1142,6 +1495,8 @@ def dispatch(name: str, args: dict | None = None) -> dict:
             而且模型看不到"为什么被拒绝"，只会反复重试同一个错误调用。
     不这样做：一个拼错的参数就中断 agent 循环，用户还得重跑。
     还有别的办法：让宿主捕获异常再包装；MCP 和 OpenAI 两个宿主各写一遍，容易不一致。
+    ctx（v4.4.0）：智能体流工具需要 {"workspace": Workspace, "meta": {...}}；
+            只有 handler 在注册时声明 takes_ctx 才会传入，老工具不受影响。
     """
     tool = TOOLS.get(name)
     if tool is None:
@@ -1159,7 +1514,10 @@ def dispatch(name: str, args: dict | None = None) -> dict:
         return _failure(name, exc.code, exc.message, field=exc.field, detail=exc.detail)
 
     try:
-        result = tool["handler"](cleaned)
+        if tool.get("takes_ctx"):
+            result = tool["handler"](cleaned, ctx)
+        else:
+            result = tool["handler"](cleaned)
     except ToolError as exc:
         return _failure(name, exc.code, exc.message, field=exc.field, detail=exc.detail)
     except PrepError as exc:

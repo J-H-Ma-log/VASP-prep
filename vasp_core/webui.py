@@ -13,11 +13,17 @@
     GET  /api/status       返回配置摘要 + 模型是否在线
     GET  /api/browse       弹系统原生"选择文件夹"对话框（kind=source|output）
     GET  /api/layers       层识别（只读）：?source=&axis=&method=&tol= → 层表
+    GET  /api/llm/models   列出模型端点上的可用模型（模型下拉框用，只读）
+    GET  /api/agent/status 智能体会话轮询：?after=序列号 → 事件增量 + diff
     POST /api/preview      {source, output, text} → 读文件/理解/试算/diff
     POST /api/layer/preview {source, layers, shift, mode, axis, method, tol}
                            → 层间平移（结构化面板，不经自然语言理解）
     POST /api/rotate/preview {source, layers, angle, about, pivot, axis, unit, method, tol}
                              → 层间旋转（结构化面板，不经自然语言理解）
+    POST /api/agent/start  {source, task} → 开智能体会话（后台线程跑循环）
+    POST /api/agent/stop   {session_id} → 请求停止（下一个检查点生效）
+    POST /api/agent/write  {session_id, name} → 用户点「写入」后落盘 runs/<名称>/
+    POST /api/llm/model    {model} → 切换模型（存 local.toml + 立即生效）
     POST /api/write        {job_id, confirm:true} → 真正写入输出目录
     错误统一返回 {"ok": false, "error": "..."}，网页上直接显示。
 
@@ -42,6 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from . import agent_service
 from . import batch as batch_mod
 from . import browse
 from . import config as config_mod
@@ -214,7 +221,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/4.3.1"
+    server_version = "vasp-prep/4.4.0"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -376,6 +383,18 @@ class Handler(BaseHTTPRequestHandler):
                         tol=(float(tol_raw) if tol_raw else None))
                 table["ok"] = True
                 return self._json(200, table)
+            if path == "/api/llm/models":
+                # 模型下拉框的数据源：只列名字，不鉴权、不返回 key。
+                return self._json(200, {"ok": True, **llm_mod.list_models(CFG)})
+            if path == "/api/agent/status":
+                qs = parse_qs(urlparse(self.path).query)
+                try:
+                    after = int((qs.get("after") or ["0"])[0])
+                except ValueError:
+                    raise PrepError("after 必须是整数（事件序列号）")
+                session = agent_service.status(after_seq=after)
+                session["ok"] = True
+                return self._json(200, session)
             return self._json(404, {"ok": False,
                                     "error": f"没有这个路径：GET {path}"})
         except PrepError as exc:
@@ -520,6 +539,45 @@ class Handler(BaseHTTPRequestHandler):
                         dirs = [db_mod.import_file(p, provider=provider, subdir=subdir,
                                                    cfg=CFG, force=bool(data.get("force")))]
                 return self._json(200, {"ok": True, "paths": [str(d) for d in dirs]})
+            if path == "/api/agent/start":
+                # 智能体模式入口：后台线程跑 run_agent，网页轮询 /api/agent/status。
+                # 同一时刻只允许一个会话；模型在循环里永远拿不到写盘权限（yes_write=False）。
+                source = str(data.get("source") or "").strip()
+                task = str(data.get("task") or "").strip()
+                if not source:
+                    raise PrepError("请先选源目录（含 POSCAR 的文件夹）")
+                if not task:
+                    raise PrepError("请写一句任务，例如「ENCUT 调到 520，K 点改成 5 5 1」")
+                with _PREP_LOCK:
+                    session = agent_service.start(source, task, CFG)
+                return self._json(200, {"ok": True, "session": session})
+            if path == "/api/agent/stop":
+                out = agent_service.stop(str(data.get("session_id") or "") or None)
+                return self._json(200, {"ok": True, **out})
+            if path == "/api/agent/write":
+                # 会话落盘：只走这一条路（用户点按钮）；模型调 commit_job 会被循环拦截。
+                sid = str(data.get("session_id") or "").strip()
+                name = str(data.get("name") or "").strip()
+                if not data.get("confirm"):
+                    raise PrepError("写入需要 confirm=true（网页上就是那次确认点击）")
+                with _PREP_LOCK:
+                    out = agent_service.write(sid, name, CFG)
+                return self._json(200, {"ok": True, **out})
+            if path == "/api/llm/model":
+                # 切换模型：写 local.toml（重启仍生效）+ 改内存 CFG（立即生效）。
+                # 存完顺手探活，把"端点没有这个模型"当场告诉用户，而不是等任务失败。
+                model = str(data.get("model") or "").strip()
+                try:
+                    config_mod.save_local_llm_model(model)
+                except ValueError as exc:
+                    raise PrepError(str(exc)) from exc
+                CFG.llm.model = model
+                pr = llm_mod.probe(CFG)
+                return self._json(200, {"ok": True, "model": model,
+                                        "source": "local",
+                                        "model_available": pr.available,
+                                        "probe_reason": pr.reason,
+                                        "models": pr.models})
             if path == "/api/write":
                 jid = str(data.get("job_id") or "")
                 if not data.get("confirm"):

@@ -17,6 +17,8 @@ import os
 import shutil
 import sys
 import threading
+import time
+import types
 import unittest
 import urllib.error
 import urllib.parse
@@ -24,9 +26,11 @@ import urllib.request
 import uuid
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 from vasp_core import service
 from vasp_core import webui
+from vasp_core import workspace as workspace_mod
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -475,6 +479,169 @@ class TestWeb(unittest.TestCase):
         self.assertIsNotNone(info)
         self.assertTrue(info.get("ok"))
         self.assertTrue(info.get("version"))
+
+    # ---- 智能体 / 模型选择（v4.4.0）----
+    # 端点形状测试：路由、错误文案、以及"模型永远拿不到写盘权限"。
+    # 会话的真实行为（事件增量/停止/写入约束）在 test_agent_service.py 里测。
+
+    def _poll_agent(self, states, timeout: float = 6.0) -> dict:
+        deadline = time.time() + timeout
+        last: dict = {}
+        while time.time() < deadline:
+            status, data = self._get("/api/agent/status?after=0")
+            last = json.loads(data)
+            if last.get("state") in states:
+                return last
+            time.sleep(0.05)
+        raise AssertionError(f"等待状态 {states} 超时，实际 {last.get('state')} "
+                             f"error={last.get('error')}")
+
+    def test_llm_models_endpoint(self):
+        # 端点在线与否都能答：只断言 JSON 形状，不断言 available
+        status, data = self._get("/api/llm/models")
+        self.assertEqual(status, 200)
+        body = json.loads(data)
+        self.assertTrue(body["ok"])
+        self.assertIn("available", body)
+        self.assertIn("models", body)
+        self.assertIn("base_url", body)
+
+    def test_agent_status_no_session(self):
+        # GET 的 4xx 会直接抛 HTTPError（本文件惯例）：读 body 断言文案
+        with mock.patch.object(webui.agent_service, "_SESSION", None):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self._get("/api/agent/status?after=0")
+        body = json.loads(cm.exception.read().decode("utf-8"))
+        self.assertEqual(cm.exception.code, 400)
+        self.assertFalse(body["ok"])
+        self.assertIn("还没有智能体会话", body["error"])
+
+    def test_agent_status_bad_after(self):
+        with mock.patch.object(webui.agent_service, "_SESSION", None):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self._get("/api/agent/status?after=xyz")
+        body = json.loads(cm.exception.read().decode("utf-8"))
+        self.assertIn("after 必须是整数", body["error"])
+
+    def test_agent_start_missing_source_and_task(self):
+        with mock.patch.object(webui.agent_service, "_SESSION", None):
+            status, data = self._post("/api/agent/start", {"task": "x"})
+            self.assertEqual(status, 400)
+            self.assertIn("源目录", data["error"])
+            status, data = self._post("/api/agent/start", {"source": str(self.src)})
+            self.assertEqual(status, 400)
+            self.assertIn("请写一句任务", data["error"])
+
+    def test_agent_full_session_via_http(self):
+        # 端到端：start → 后台假循环改 INCAR → 轮询到 pending_write → 写入落盘
+        mos2 = self._mos2_src("mos2agent")
+        ws_box: dict = {}
+
+        def fake_run_agent(**kwargs):
+            ws_box["ctx"] = kwargs["ctx"]
+
+            def gen():
+                ws = kwargs["ctx"]["workspace"]
+                (ws.dir / "INCAR").write_text("ENCUT = 520\n", encoding="utf-8")
+                yield {"event": "tool_call", "turn": 1, "id": "c1",
+                       "name": "edit_incar", "args": {"set": {"ENCUT": 520}}}
+                yield {"event": "tool_result", "turn": 1, "id": "c1",
+                       "name": "edit_incar", "ok": True, "result": {},
+                       "error": None}
+                yield {"event": "final", "text": "ENCUT 调到 520"}
+            return gen()
+
+        patches = [
+            mock.patch.object(webui.agent_service, "_SESSION", None),
+            mock.patch.object(webui.agent_service, "ROOT", self.tmp),
+            mock.patch.object(webui.agent_service, "llm_probe",
+                              lambda cfg: types.SimpleNamespace(
+                                  available=True, reason="ok", models=["fake"])),
+            mock.patch.object(webui.agent_service, "run_agent", fake_run_agent),
+            # 暂存工作区指进测试目录，不在真仓库根下留 .tmp_agent 残留
+            # （webui 本身不 import workspace；agent_service 的 workspace_create
+            #   就是 vasp_core.workspace.create，读的是该模块的全局 AGENTS_TMP）
+            mock.patch.object(workspace_mod, "AGENTS_TMP",
+                              self.tmp / "agents_tmp"),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+        status, data = self._post("/api/agent/start", {
+            "source": str(mos2), "task": "ENCUT 调到 520"})
+        self.assertEqual(status, 200)
+        session = data["session"]
+        # start 返回时假循环可能已经跑完：running/pending_write 都合法
+        self.assertIn(session["state"], ("running", "pending_write"))
+        sid = session["session_id"]
+
+        snap = self._poll_agent({"pending_write"})
+        self.assertEqual(snap["session_id"], sid)
+        self.assertEqual(snap["final_text"], "ENCUT 调到 520")
+        self.assertIn("INCAR", snap["changed_files"])
+        # 写盘闸在循环层：网页会话的模型永远 yes_write=False
+        # （这里用假循环验证不了 call_model，闸的行为在 test_agent_session 测）
+
+        status, data = self._post("/api/agent/write", {
+            "session_id": sid, "name": "agent_http_out", "confirm": True})
+        self.assertEqual(status, 200)
+        out_dir = Path(data["out_dir"])
+        self.addCleanup(lambda: shutil.rmtree(out_dir, ignore_errors=True))
+        names = {p.name for p in out_dir.iterdir()}
+        self.assertEqual(names, {"POSCAR", "INCAR", "agent_report.md"})
+        self.assertIn("ENCUT = 520",
+                      (out_dir / "INCAR").read_text(encoding="utf-8"))
+
+        snap = json.loads(self._get("/api/agent/status?after=0")[1])
+        self.assertEqual(snap["state"], "written")
+        self.assertEqual(snap["written_to"], str(out_dir))
+
+    def test_agent_write_requires_confirm(self):
+        with mock.patch.object(webui.agent_service, "_SESSION", None):
+            status, data = self._post("/api/agent/write",
+                                      {"session_id": "none", "name": "x"})
+        self.assertEqual(status, 400)
+        self.assertIn("confirm", data["error"])
+
+    def test_llm_model_switch(self):
+        # 换模型：写 local.toml + 改内存 CFG；两个动作都要隔离
+        # （绝不能把测试的模型名写进用户真实的 vasp-prep.local.toml）
+        saved: list[str] = []
+        patches = [
+            mock.patch.object(webui.config_mod, "save_local_llm_model",
+                              lambda m: saved.append(m)),
+            mock.patch.object(webui.CFG.llm, "model",
+                              webui.CFG.llm.model),  # 退出时还原内存值
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+        status, data = self._post("/api/llm/model", {"model": "test-model:1b"})
+        self.assertEqual(status, 200)
+        body = data
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["model"], "test-model:1b")
+        self.assertEqual(body["source"], "local")
+        self.assertEqual(saved, ["test-model:1b"])
+        # 形状：探活结果三件套都在（在线与否取决于环境，不断言值）
+        for key in ("model_available", "probe_reason", "models"):
+            self.assertIn(key, body)
+
+    def test_llm_model_empty_rejected(self):
+        patches = [
+            mock.patch.object(webui.config_mod, "save_local_llm_model",
+                              lambda m: (_ for _ in ()).throw(
+                                  ValueError("模型名不能为空"))),
+            mock.patch.object(webui.CFG.llm, "model", webui.CFG.llm.model),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        status, data = self._post("/api/llm/model", {"model": "   "})
+        self.assertEqual(status, 400)
+        self.assertIn("模型名", data["error"])
 
 
 if __name__ == "__main__":

@@ -4,15 +4,35 @@
 
 它做什么
 --------
-把一个自然语言任务交给模型，模型可以调用 vasp_core.tools 里的 8 个工具
-（读结构 / 读 INCAR / 提配方 / 校验 / 写算例 / 核验结果 / 生成超算命令提示）。
+把一个自然语言任务交给模型，模型可以调用 vasp_core.tools 里的 16 个工具
+（读结构 / 读 INCAR / 读 KPOINTS / 提配方 / 校验 / 写算例 / 施加结构操作 /
+编辑 INCAR / 编辑 KPOINTS / 整文替换 / 会话校验 / 落盘 / 核验结果 / 提交提示）。
 循环完全用标准库 urllib 实现，不依赖 openai SDK，方便离线环境部署。
+
+两种工作模式（v4.4.0）
+----------------------
+* tools（原生 function calling）：模型返回 tool_calls，协议标准；
+* json（JSON 动作协议）：端点不支持 tools 时自动降级，模型每步只输出
+  {"action": 名字, "args": {...}} 或 {"final": "答复"}。
+  降级条件：首次带 tools 的请求收到 HTTP 4xx（本地小模型网关的常见表现）。
+
+事件化循环
+----------
+run_agent() 是生成器，逐个产出事件（turn_start / model_text / tool_call /
+tool_result / mode_fallback / final），CLI 只取最终答复，网页把事件流实时
+画成时间线——同一条循环，两种消费方式，绝不出现两套循环。
+
+智能体模式（--source）
+----------------------
+传 --source 后先建 `.tmp_agent/<会话>/workspace/` 暂存工作区（源目录只读），
+apply_ops / edit_incar / edit_kpoints / replace_file_text / validate_inputs /
+commit_job 这些会话工具才可用；不传时这些工具会返回 no-session 拒绝，
+配方流工具（propose_recipe → validate_recipe → write_inputs）不受影响。
 
 安全边界
 --------
-* 工具层里只有 write_inputs 是 mutating；**不加 --yes-write 时一律拒绝**，
-  即使模型自己填了 confirm=true。
-* 写盘仍然要求参数 confirm=true（两道闸，见 vasp_core/tools.py 的说明）。
+* 只有 write_inputs / commit_job 真正写用户磁盘：需要 --yes-write 且参数
+  confirm=true（两道闸）；apply_ops 等四个"暂存写"工具只改 .tmp_agent 副本。
 * 本程序没有任何提交作业的代码路径；submit_hint 只返回命令文本。
 * 模型不可达/返回格式错误时直接报错退出，**绝不伪造工具结果或最终答案**。
 
@@ -37,17 +57,21 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .errors import InputError, PrepError, StructureError
 from .tools import TOOLS, dispatch, tool_specs_openai
+from .workspace import create as workspace_create
 
-__all__ = ["AgentError", "main", "call_model", "run_once"]
+__all__ = ["AgentError", "main", "call_model", "run_once", "run_agent"]
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -56,19 +80,53 @@ EXIT_MODEL = 7
 SYSTEM_PROMPT = """你是 VASP 前处理助手，负责把用户的中文需求变成可复核的 VASP 算例输入。
 
 严格遵守下面的工作顺序与边界：
-1. 信息不足时先调用 workspace_status / read_structure / read_incar 了解现状，
-   不要猜测文件路径和结构内容。
-2. 用 propose_recipe 得到候选配方；needs_human 里的内容（slab 切面、固定层、
-   DFT+U、赝势选择、磁序、收敛测试等）必须交给人决定，不要自行补全。
-3. 用 validate_recipe 做真校验。把 incar_diff、结构变化（natoms/体积/ops）、
-   issues 如实转述给人看；有 ERROR 时先改配方，不要写盘。
-4. 只有用户在看到校验结果后明确确认，才调用 write_inputs，且必须传 confirm=true。
-   写完后把 INCAR.diff 和 change_report.md 的关键内容给人复核。
-5. 生成算例后可以用 verify_run 核验已有结果；submit_hint 只给出 --dry-run 命令
-   文本，绝不自动提交作业，也不要声称已经提交。
-6. 所有数值以工具结果为准；工具失败就如实说明失败原因，绝不编造结果或路径。
+1. 信息不足时先调用 workspace_status / read_structure / read_incar / read_file /
+   read_kpoints 了解现状，不要猜测文件路径和文件内容。
+2. 改结构的任务用 apply_ops 对暂存副本施加操作（op 名与配方一致，index 一律 1 基）；
+   改 INCAR 用 edit_incar；改 KPOINTS 用 edit_kpoints；只有结构化工具确实做不到时
+   才用 replace_file_text 整文替换并说明原因。所有编辑只发生在暂存副本上，
+   源目录只读，没有任何工具能改源文件。
+3. INCAR 的危险键（DFT+U/NELECT/泛函/电荷类）默认拒绝；确实需要时说明理由并传
+   allow_dangerous=true，并在最终答复里明确提醒用户人工复核。
+4. 修改完成后调用 validate_inputs 做交叉校验，把 issues 如实转述给用户；
+   有 ERROR 必须先修复，不要 commit。
+5. 只有用户明确同意后才能调用 commit_job（confirm=true），out_dir 必须是尚不存在的
+   新目录；网页会话里写入由用户点按钮完成，此时不要调用 commit_job。
+6. 配方流工具（propose_recipe / validate_recipe / write_inputs）仍然可用，适合
+   "一句话生成整个算例"的场景；与暂存编辑路线不要在同一个任务里反复横跳。
+7. verify_run 核验已有结果；submit_hint 只给出 --dry-run 命令文本，
+   绝不自动提交作业，也不要声称已经提交。
+8. 所有数值以工具结果为准；工具失败就如实说明失败原因，绝不编造结果或路径。
 
 回复使用中文，简洁、分点，明确区分"文件里记录的 / 程序计算的 / 你的推断"。"""
+
+
+JSON_ACTION_PROMPT = """你是 VASP 前处理智能体。每一步只输出一个 JSON 对象，不要输出任何其他文字：
+调用工具：{"action": "<工具名>", "args": {<参数对象>}}
+任务完成：{"final": "<给用户的中文答复>"}
+
+可用工具：
+{tools_brief}
+
+纪律：先读后改（read_file / read_kpoints / read_structure）；改完必须 validate_inputs
+并把结果转述给用户；commit_job 需要 confirm=true 且 out_dir 是不存在的新目录；
+所有编辑只发生在暂存副本上，源目录只读；工具参数里的 index 一律 1 基；
+绝不编造工具结果；危险键需要 allow_dangerous=true 并在 final 里提醒用户。"""
+
+
+def _tools_brief() -> str:
+    """把注册表压成"名字: 一句话"清单，塞进 JSON 动作协议的系统提示。"""
+    lines = []
+    for tool in TOOLS.values():
+        desc = " ".join(tool["description"].split())
+        if len(desc) > 120:
+            desc = desc[:120] + "…"
+        lines.append(f"- {tool['name']}: {desc}")
+    return "\n".join(lines)
+
+
+def _json_system_prompt() -> str:
+    return JSON_ACTION_PROMPT.replace("{tools_brief}", _tools_brief())
 
 
 class AgentError(Exception):
@@ -140,11 +198,14 @@ def call_model(*, base_url: str, api_key: str | None, model: str,
     payload = {
         "model": model,
         "messages": messages,
-        "tools": tools,
-        "tool_choice": "auto",
         "temperature": 0.2,
         "stream": False,
     }
+    if tools:
+        # 不带 tools 的请求是 JSON 动作协议模式：省略字段而不是传空数组，
+        # 有些严格网关会把 "tools": [] 当成非法参数。
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -190,53 +251,176 @@ def _tool_error(name: str, code: str, message: str) -> dict:
                                                  "field": None, "detail": None}}
 
 
-def run_once(*, base_url: str, api_key: str | None, model: str, task: str,
-             max_turns: int, yes_write: bool, timeout: float, trace: TraceWriter) -> str:
-    """跑完一次完整对话，返回模型最终文本；失败抛 AgentError。
+def _extract_action(text: str) -> dict | None:
+    """从模型文本里提取动作 JSON；不是合法对象就返回 None。
 
-    做什么：维护 messages，循环"模型 → 工具 → 模型"，直到没有 tool_calls。
-    为什么用"回放 assistant 原消息"：OpenAI 协议要求 tool 消息必须对应上一条
-            assistant 的 tool_call_id，任何字段改写都可能被服务端拒绝。
-    不这样做：自己重组 assistant 消息，容易丢 tool_calls 或 id，导致 400。
-    还有别的办法：Responses API（更复杂，且不是所有兼容网关都支持）。
+    容忍 ```json 围栏与前后闲话：截取第一个配平的大括号块再解析。
+    为什么不做更激进的修复（补引号/去注释）：猜出来的 action 比失败更危险。
     """
+    if not text:
+        return None
+    s = text.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[a-zA-Z]*\s*", "", s)
+        s = re.sub(r"\s*```$", "", s).strip()
+    if not s.startswith("{"):
+        i = s.find("{")
+        if i < 0:
+            return None
+        s = s[i:]
+    depth = 0
+    in_str = False
+    esc = False
+    for idx, ch in enumerate(s):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    obj = json.loads(s[:idx + 1])
+                except ValueError:
+                    return None
+                return obj if isinstance(obj, dict) else None
+    return None
+
+
+def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
+              max_turns: int, yes_write: bool, timeout: float,
+              trace: TraceWriter | None = None, ctx: dict | None = None,
+              run_label: int = 0, cancel_check: Any = None):
+    """事件化智能体循环（生成器）：CLI 与网页共用同一条循环。
+
+    产出事件（dict）：
+      {"event": "turn_start", "turn": n, "mode": "tools"|"json"}
+      {"event": "model_text", "turn": n, "text": ..., "tool_calls": [...]}
+      {"event": "mode_fallback", "turn": n, "reason": ...}   # tools→json 降级
+      {"event": "notice", "turn": n, "level": "warn", "message": ...}
+      {"event": "tool_call", "turn": n, "id": ..., "name": ..., "args": {...}}
+      {"event": "tool_result", "turn": n, "id": ..., "name": ..., "ok": ...,
+       "result": ..., "error": ...}
+      {"event": "final", "text": ...}                        # 收尾
+    失败抛 AgentError。cancel_check 是无参函数，返回 True 表示用户要求停止。
+    """
+    if not 1 <= max_turns <= 50:
+        raise AgentError("max_turns 必须在 1–50 之间")
     messages: list[dict] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": task},
     ]
-    tools = tool_specs_openai()
+    tool_specs = tool_specs_openai()
+    mode = "tools"
+    json_failures = 0
+
+    def _stopped() -> bool:
+        try:
+            return bool(cancel_check()) if cancel_check is not None else False
+        except Exception:  # noqa: BLE001 - 取消钩子坏了不能拖垮主循环
+            return False
 
     for turn in range(1, max_turns + 1):
-        trace.log("request", turn=turn, url=_chat_url(base_url), model=model,
-                  n_messages=len(messages))
-        print(f"[run {trace.run_index}][turn {turn}] -> 请求模型（messages={len(messages)}）", flush=True)
+        if _stopped():
+            raise AgentError("已按用户要求停止", exit_code=EXIT_USAGE)
+        if trace:
+            trace.log("request", turn=turn, url=_chat_url(base_url), model=model,
+                      n_messages=len(messages), mode=mode)
+        print(f"[run {run_label}][turn {turn}] -> 请求模型"
+              f"（messages={len(messages)}，mode={mode}）", flush=True)
+        yield {"event": "turn_start", "turn": turn, "mode": mode}
 
-        message = call_model(base_url=base_url, api_key=api_key, model=model,
-                             messages=messages, tools=tools, timeout=timeout)
+        try:
+            message = call_model(base_url=base_url, api_key=api_key, model=model,
+                                 messages=messages,
+                                 tools=None if mode == "json" else tool_specs,
+                                 timeout=timeout)
+        except AgentError as exc:
+            # HTTP 4xx 且还没降级过：端点多半不支持 function calling，
+            # 切 JSON 动作协议重试一次；再失败就把原始错误抛出去。
+            if (mode == "tools" and exc.exit_code == EXIT_MODEL
+                    and "HTTP" in exc.message):
+                mode = "json"
+                messages[0]["content"] = _json_system_prompt()
+                reason = f"端点不支持 tools（{exc.message[:140]}），已切换 JSON 动作协议"
+                print(f"[run {run_label}][mode] {reason}", flush=True)
+                yield {"event": "mode_fallback", "turn": turn, "reason": reason}
+                message = call_model(base_url=base_url, api_key=api_key, model=model,
+                                     messages=messages, tools=None, timeout=timeout)
+            else:
+                raise
 
         content = message.get("content") or ""
         tool_calls = message.get("tool_calls") or []
-        trace.log("response", turn=turn, content=content,
-                  tool_calls=[{"id": tc.get("id"), "name": tc.get("function", {}).get("name"),
-                               "arguments": tc.get("function", {}).get("arguments")}
-                              for tc in tool_calls])
-        print(f"[run {trace.run_index}][turn {turn}] <- 模型"
+        call_briefs = [{"id": tc.get("id"),
+                        "name": (tc.get("function") or {}).get("name"),
+                        "arguments": (tc.get("function") or {}).get("arguments")}
+                       for tc in tool_calls]
+        if trace:
+            trace.log("response", turn=turn, content=content,
+                      tool_calls=[{"id": b["id"], "name": b["name"],
+                                   "arguments": b["arguments"]} for b in call_briefs])
+        print(f"[run {run_label}][turn {turn}] <- 模型"
               f"（content={_preview(content, 120)!r}, tool_calls={len(tool_calls)}）", flush=True)
+        yield {"event": "model_text", "turn": turn, "text": content,
+               "tool_calls": call_briefs}
+
+        pending: list[tuple[str, str, Any]] = []
+        if tool_calls:
+            for call in tool_calls:
+                function = call.get("function") or {}
+                pending.append((call.get("id") or f"call_{turn}_{len(messages)}",
+                                function.get("name") or "",
+                                function.get("arguments")))
+        else:
+            action = _extract_action(content)
+            if mode == "tools" and action is None:
+                # tools 模式下的普通最终答复
+                if not content.strip():
+                    raise AgentError("模型既没有调用工具也没有给出答复（空响应）",
+                                     exit_code=EXIT_MODEL)
+                yield {"event": "final", "text": content}
+                return
+            if action is None or ("action" not in action and "final" not in action):
+                json_failures += 1
+                if json_failures >= 2:
+                    raise AgentError("模型连续 2 次没有输出合法的动作 JSON，已停止"
+                                     "（换支持工具调用的模型，或检查端点日志）",
+                                     exit_code=EXIT_MODEL)
+                messages.append(message)
+                messages.append({"role": "user",
+                                 "content": "你的上一条输出不是合法的动作 JSON。"
+                                            "只输出 {\"action\": …, \"args\": …} 或 "
+                                            "{\"final\": …}，不要有其他文字。"})
+                yield {"event": "notice", "turn": turn, "level": "warn",
+                       "message": "模型输出不是合法动作 JSON，已提醒重试（连续 2 次将停止）"}
+                continue
+            json_failures = 0
+            if "final" in action:
+                text = str(action.get("final") or "").strip()
+                if not text:
+                    raise AgentError("模型的 final 是空的", exit_code=EXIT_MODEL)
+                yield {"event": "final", "text": text}
+                return
+            pending.append((f"json_{turn}", str(action.get("action") or ""),
+                            action.get("args")))
 
         # 必须原样回放：tool 消息要用这里的 id 对应；不要重建字段。
         messages.append(message)
 
-        if not tool_calls:
-            if not content.strip():
-                raise AgentError("模型既没有调用工具也没有给出答复（空响应）", exit_code=EXIT_MODEL)
-            return content
-
-        for call in tool_calls:
-            function = call.get("function") or {}
-            name = function.get("name") or ""
-            call_id = call.get("id") or f"call_{turn}_{len(messages)}"
-            raw_args = function.get("arguments")
-
+        for call_id, name, raw_args in pending:
+            if _stopped():
+                raise AgentError("已按用户要求停止", exit_code=EXIT_USAGE)
+            yield {"event": "tool_call", "turn": turn, "id": call_id,
+                   "name": name, "args": raw_args}
             try:
                 if isinstance(raw_args, dict):
                     args = raw_args
@@ -245,33 +429,68 @@ def run_once(*, base_url: str, api_key: str | None, model: str, task: str,
                 if not isinstance(args, dict):
                     raise ValueError("arguments 不是 JSON 对象")
             except (ValueError, TypeError) as exc:
-                result = _tool_error(name, "invalid-arguments", f"工具参数不是合法 JSON 对象：{exc}")
-                trace.log("tool_result", turn=turn, tool=name, ok=False, code="invalid-arguments")
-                print(f"[run {trace.run_index}][turn {turn}][tool] {name} 参数解析失败：{exc}", flush=True)
+                result = _tool_error(name, "invalid-arguments",
+                                     f"工具参数不是合法 JSON 对象：{exc}")
+                print(f"[run {run_label}][turn {turn}][tool] {name} 参数解析失败：{exc}",
+                      flush=True)
             else:
-                if TOOLS.get(name, {}).get("mutating") and not yes_write:
-                    # 这是智能体层的写盘闸：即使模型自己写 confirm=true 也不能写。
+                info = TOOLS.get(name)
+                if (info is not None and info.get("mutating")
+                        and not info.get("staging") and not yes_write):
+                    # 这是智能体层的写盘闸：write_inputs/commit_job 这类真正
+                    # 写用户磁盘的工具，即使模型自己写 confirm=true 也不能写；
+                    # 暂存写（staging）不算——那只是改 .tmp_agent 的副本。
                     result = _tool_error(
                         name, "write-not-confirmed",
-                        "该工具会写文件，但本次运行没有加 --yes-write；请先向用户展示校验结果并等待确认。")
+                        "该工具会写用户文件，但本次运行没有加 --yes-write；"
+                        "请先向用户展示校验结果并等待确认"
+                        "（网页会话里写入由用户点「写入」按钮完成）。")
                 else:
-                    result = dispatch(name, args)
+                    result = dispatch(name, args, ctx)
                 ok = bool(result.get("ok"))
-                trace.log("tool_result", turn=turn, tool=name, ok=ok,
-                          mutating=bool(TOOLS.get(name, {}).get("mutating")),
-                          error=result.get("error"),
-                          result=result.get("result"))
-                print(f"[run {trace.run_index}][turn {turn}][tool] {name} -> "
+                if trace:
+                    trace.log("tool_result", turn=turn, tool=name, ok=ok,
+                              mutating=bool((info or {}).get("mutating")),
+                              error=result.get("error"),
+                              result=result.get("result"))
+                print(f"[run {run_label}][turn {turn}][tool] {name} -> "
                       f"{'ok' if ok else 'rejected:' + str((result.get('error') or {}).get('code'))}",
                       flush=True)
 
-            messages.append({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": json.dumps(result, ensure_ascii=False),
-            })
+            result_json = json.dumps(result, ensure_ascii=False)
+            if mode == "tools" and any(b["id"] == call_id for b in call_briefs):
+                messages.append({"role": "tool", "tool_call_id": call_id,
+                                 "content": result_json})
+            else:
+                messages.append({"role": "user",
+                                 "content": f"工具 {name} 返回：\n{result_json}"})
+            yield {"event": "tool_result", "turn": turn, "id": call_id,
+                   "name": name, "ok": bool(result.get("ok")),
+                   "result": result.get("result"), "error": result.get("error")}
 
     raise AgentError(f"超过 --max-turns={max_turns} 仍未得到最终答复（已停止，避免无限循环）")
+
+
+def run_once(*, base_url: str, api_key: str | None, model: str, task: str,
+             max_turns: int, yes_write: bool, timeout: float, trace: TraceWriter,
+             ctx: dict | None = None, run_label: int | None = None,
+             cancel_check: Any = None) -> str:
+    """跑完一次完整对话，返回模型最终文本；失败抛 AgentError。
+
+    CLI 兼容入口：消费 run_agent 的事件流只取 final。网页用 run_agent
+    直接拿事件流画时间线，不走这里。
+    """
+    label = trace.run_index if run_label is None else run_label
+    final = None
+    for ev in run_agent(base_url=base_url, api_key=api_key, model=model,
+                        task=task, max_turns=max_turns, yes_write=yes_write,
+                        timeout=timeout, trace=trace, ctx=ctx,
+                        run_label=label, cancel_check=cancel_check):
+        if ev.get("event") == "final":
+            final = ev.get("text")
+    if final is None:
+        raise AgentError("循环结束却没有得到最终答复（内部错误）", exit_code=EXIT_MODEL)
+    return final
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -298,7 +517,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-turns", type=int, default=12,
                         help="最大模型轮数，1–50（默认 12）")
     parser.add_argument("--yes-write", action="store_true",
-                        help="允许 mutating 工具（write_inputs）；不加时写盘工具一律被拒")
+                        help="允许 mutating 工具（write_inputs/commit_job）；不加时写盘工具一律被拒")
+    parser.add_argument("--source", default=None,
+                        help="智能体模式：源目录（建暂存工作区，启用 apply_ops/edit_* 等"
+                             "会话工具；源目录本身只读，最终落盘仍需确认）")
     parser.add_argument("--runs", type=int, default=1,
                         help="连续跑几次完整任务（1–10，默认 1；用于观察稳定性，首次失败即停）")
     parser.add_argument("--timeout", type=float, default=60.0,
@@ -378,6 +600,20 @@ def main(argv: list[str] | None = None) -> int:
           f"tools={len(TOOLS)} version={__version__}", flush=True)
     print(f"[配置] trace -> {trace_path}", flush=True)
 
+    # 智能体模式：建暂存工作区（源目录只读），把工作区和任务元数据放进 ctx。
+    ctx: dict | None = None
+    if args.source:
+        session_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+        try:
+            ws = workspace_create(args.source, session_id)
+        except (InputError, StructureError, PrepError) as exc:
+            print(f"[错误] 无法建立暂存工作区：{exc}", file=sys.stderr)
+            return EXIT_USAGE
+        ctx = {"workspace": ws,
+               "meta": {"task": task, "model": model,
+                        "finished_at": datetime.now().isoformat(timespec="seconds")}}
+        print(f"[配置] 智能体模式：源目录={ws.source} 暂存 -> {ws.dir}", flush=True)
+
     try:
         for run_index in range(1, args.runs + 1):
             trace.run_index = run_index
@@ -387,7 +623,8 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 final = run_once(base_url=base_url, api_key=api_key, model=model,
                                  task=task, max_turns=args.max_turns,
-                                 yes_write=args.yes_write, timeout=args.timeout, trace=trace)
+                                 yes_write=args.yes_write, timeout=args.timeout,
+                                 trace=trace, ctx=ctx)
             except AgentError as exc:
                 trace.log("run_failed", run=run_index, error=exc.message,
                           exit_code=exc.exit_code)

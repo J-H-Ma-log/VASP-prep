@@ -561,7 +561,7 @@ key 只用于请求头，不会写进 `SOURCE.json`。
   author  = {Ma, Junhao},
   title   = {vasp-prep: 自然语言驱动的 VASP 前处理工具},
   year    = {2026},
-  version = {4.3.1},
+  version = {4.4.0},
   url     = {https://github.com/J-H-Ma-log/vasp-prep},
   note    = {MIT License}
 }
@@ -662,3 +662,60 @@ python -m vasp_core.prep recipe.json --write  # 写入
 绕堆叠轴旋转时每个原子的层高精确不变（层间距、真空都不动）。转完自动做
 最小镜像距离碰撞检查（与 shift_layer 同款，< 0.8 Å 警告），`pivot: center`
 时多选的每层绕各自质心独立转，`origin`/`custom` 则共用一个支点。
+
+---
+
+## 19. 智能体模式（v4.4.0，模型自主改前处理文件）
+
+一句话任务交给模型，它自己读文件、调工具、逐步修改 **POSCAR / INCAR / KPOINTS**，
+每一步都经过校验并生成 diff；你全程只看到时间线和变更，点「写入」才落盘。
+
+### 19.1 工作方式
+
+- 源目录**只读**：开工时把 POSCAR（以及已有的 INCAR/KPOINTS）复制进
+  暂存工作区 `.tmp_agent/<会话>/`，模型的所有修改都发生在暂存区。
+- 模型可用的工具（16 个中的新增 8 个）：`read_file` / `read_kpoints` /
+  `apply_ops`（复用全部结构算子）/ `edit_incar` / `edit_kpoints` /
+  `replace_file_text`（兜底整文替换，必须过解析器校验）/ `validate_inputs`
+  / `commit_job`。
+- 每次修改后自动重跑一致性检查（KSPACING×KPOINTS 冲突、ISPIN×MAGMOM 等），
+  结果作为 issue 反馈给模型；最后一步 `validate_inputs` 的 verdict 也会给你看。
+- **写盘只有一条路**：你点「写入」。模型在网页会话里拿不到写盘权限
+  （`commit_job` 会被循环层拦截为"写入需要确认"）。
+
+### 19.2 网页与命令行
+
+网页新增「智能体」页签：源目录 + 一句任务 → 开始 → 时间线实时滚动
+（每次工具调用与结果）→ 结束后看 POSCAR/INCAR/KPOINTS 三个 diff → 写入。
+页头新增**模型下拉框**：列出本地端点上的全部模型，选中即写入
+`vasp-prep.local.toml`（重启仍生效）并立即探活。
+
+命令行（适合脚本/服务器）：
+
+```bash
+python -m vasp_core.agent --source 材料目录 --task "ENCUT 调到 520，顶层沿 a 滑移 1/3"
+python -m vasp_core.agent --source 材料目录 --task "..." --yes-write  # 允许模型写盘（谨慎）
+```
+
+### 19.3 模型选型
+
+任何 **OpenAI 兼容端点**都行（默认 Ollama `http://127.0.0.1:11434/v1`），
+但必须支持 function calling：
+
+| 显存 | 推荐 | 说明 |
+| --- | --- | --- |
+| ~8 GB | `qwen3.5:4b`（默认） | RTX 5060 Laptop 实测可用，Agent 能力突出 |
+| 12 GB+ | `qwen3:8b` / `qwen3:14b` | 工具调用更稳，复杂任务更少走偏 |
+
+模型不支持原生 function calling 时自动降级为 **JSON 动作协议**
+（`{"action": 工具名, "args": {...}}`），行为一致，无需配置。
+
+### 19.4 安全边界
+
+- INCAR 白名单内的键严格校验取值格式；**未知键只警告**（VASP 本身也只警告并忽略）；
+  **危险键**（LDAU*、NELECT、LHFCALC 等）默认拒绝，模型必须显式 `allow_dangerous=true`
+  且你能在时间线上看到。
+- 隐私按端点判定：端点是本机回环地址（127.0.0.1/localhost）时工具结果全文
+  可见；远程端点自动降为摘要级别。
+- 会话 trace 写进暂存区的 `agent_trace.jsonl`，可回放；写入永远创建
+  **新目录**，绝不覆盖。

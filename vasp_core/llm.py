@@ -116,6 +116,31 @@ def probe(cfg: Config, timeout: float = 3.0, model: str | None = None) -> ProbeR
                        elapsed_ms=int((time.time() - t0) * 1000))
 
 
+def list_models(cfg: Config, timeout: float = 3.0) -> dict:
+    """列出端点上的全部模型（网页"模型"下拉框的数据源）。
+
+    【为什么单独一个函数】probe() 的语义是"配置的那个模型在不在线"，找不到
+    就算不可用；模型下拉只需要"端点上有什么"，不要求配置的模型在列表里。
+    两个语义混在一个函数里，下拉框在换模型前就会变成红色报错，很反直觉。
+    """
+    base = cfg.llm.base_url.rstrip("/")
+    t0 = time.time()
+    try:
+        data = _get_json(f"{base}/models", timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        return {"available": False, "base_url": base, "models": [],
+                "reason": f"HTTP {exc.code}（端点可能不是 OpenAI 兼容）"}
+    except Exception as exc:  # 连接拒绝/超时/DNS
+        return {"available": False, "base_url": base, "models": [],
+                "reason": f"{type(exc).__name__}: {exc}"}
+    ids: list[str] = []
+    for item in data.get("data", []) if isinstance(data, dict) else []:
+        if isinstance(item, dict) and item.get("id"):
+            ids.append(str(item["id"]))
+    return {"available": True, "base_url": base, "models": ids, "reason": "ok",
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
 # ---------------------------------------------------------------------------
 # 2) 调模型：POST /chat/completions
 # ---------------------------------------------------------------------------

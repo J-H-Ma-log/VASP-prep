@@ -28,7 +28,7 @@
      右侧 1fr 整列空白，窗口拉大内容也不跟着长。
      现在：每个页签容器自己排两列，宽度随窗口伸缩。 */
   main { display: block; padding: 14px; }
-  #page-single, #page-layer, #page-rotate { display: grid; grid-template-columns: 400px minmax(0, 1fr);
+  #page-single, #page-layer, #page-rotate, #page-agent { display: grid; grid-template-columns: 400px minmax(0, 1fr);
       gap: 14px; align-items: start; }
   #page-batch, #page-db { display: grid; grid-template-columns: minmax(0, 1fr);
       gap: 14px; align-items: start; }
@@ -88,7 +88,17 @@
   tr.st-ok td { color: #cfe8cf; } tr.st-error td { color: #ffb3b3; }
   tr.st-skip td { color: var(--dim); }
   /* 窄窗口下宽表格横向滚动，不把页面撑破 */
-  #bTable, #layerTable, #rotateTable, #dbResults { overflow-x: auto; }
+  #bTable, #layerTable, #rotateTable, #agentTable, #dbResults { overflow-x: auto; }
+  /* 智能体时间线里的工具调用行 */
+  .agent-call { color: var(--accent); }
+  .agent-result-ok { color: var(--ok); }
+  .agent-result-err { color: var(--err); }
+  .agent-turn { color: var(--dim); margin-top: 4px; }
+  /* 页头模型下拉 */
+  header select { background: #1b1f27; color: var(--dim); border: 1px solid var(--line);
+                  border-radius: 10px; padding: 3px 8px; font-size: 12px; max-width: 230px;
+                  cursor: pointer; }
+  header select:focus { color: #fff; outline: none; }
 </style>
 </head>
 <body>
@@ -96,6 +106,9 @@
   <h1>VASP 前处理</h1>
   <span id="versionBadge" class="badge" title="服务端版本（webui 进程里的代码版本；与网页文件无关）">v?（未连接）</span>
   <span id="modelBadge" class="badge">正在检测模型…</span>
+  <select id="modelSelect" title="切换模型（写入 vasp-prep.local.toml，重启仍生效）；智能体页签用这里选的模型">
+    <option value="">…</option>
+  </select>
   <span id="modeBadge" class="badge">检测运行模式…</span>
   <span class="badge">只监听本机 127.0.0.1</span>
 
@@ -109,6 +122,7 @@
   <button data-page="db">数据库</button>
   <button data-page="layer">层间平移</button>
   <button data-page="rotate">层间旋转</button>
+  <button data-page="agent">智能体</button>
 </nav>
 <div class="openbar">
   <button data-open="runs">查看 runs</button>
@@ -491,6 +505,57 @@
     </div>
   </section>
 </div><!-- /page-rotate -->
+
+<div id="page-agent" hidden>
+  <section class="card">
+    <h2>智能体 1. 选目录，写任务</h2>
+
+    <label>源目录（含 POSCAR 的文件夹）</label>
+    <div class="picker">
+      <input id="agentSource" type="text" placeholder="点右边「选择…」用资源管理器挑">
+      <button id="btnPickAgentSource" type="button">选择…</button>
+    </div>
+    <div class="hint">智能体在一个<strong>暂存副本</strong>上工作：它调用工具改 POSCAR / INCAR / KPOINTS，
+      每一步都显示在右边时间线里；源目录只读，最后由你点「写入」才落到 runs\ 下。</div>
+
+    <label>任务（想让它做什么，可以一口气说几件事）</label>
+    <textarea id="agentTask" placeholder="例：ENCUT 调到 520，K 点改成 4 4 1，把顶层沿 a 方向平移一半"></textarea>
+    <div class="hint">模型会自己决定先读哪个文件、调用哪些工具；看不懂它做某步的理由时，可以直接问它。</div>
+
+    <label>输出名称（写入 runs\ 时用的文件夹名）</label>
+    <div class="picker">
+      <input id="agentOutName" type="text" placeholder="留空 = 源目录名_out">
+    </div>
+    <div class="hint">同名自动加 <code>_2</code>，绝不覆盖旧结果；写入会附带 agent_report.md 记录这次会话做了什么。</div>
+
+    <div class="row">
+      <button id="btnAgentRun" class="primary">开始执行</button>
+      <button id="btnAgentStop" disabled>停止</button>
+      <button id="btnAgentWrite" class="ok" disabled>写入输出目录</button>
+    </div>
+    <div class="hint" id="agentStatusLine">模型用页头下拉里选的那个；端点不支持工具调用时会自动降级为 JSON 动作协议。</div>
+  </section>
+
+  <section style="display:grid; gap:14px;">
+    <div class="card">
+      <h2>智能体 2. 时间线（每一步工具调用）</h2>
+      <div id="agentTimeline" class="timeline"><div class="meta">还没开始。左侧填好任务点「开始执行」。</div></div>
+    </div>
+
+    <div class="card">
+      <h2>智能体 3. 会话状态与最终答复</h2>
+      <div id="agentSummary" class="kv"><span class="meta">还没有会话。</span></div>
+      <div id="agentFinal" class="hint" style="margin-top:8px"></div>
+    </div>
+
+    <div class="card">
+      <h2>智能体 4. 暂存文件 diff（源文件 → 暂存）</h2>
+      <div id="agentTable" class="hint">这里实时显示暂存副本相对源文件的差异；写入前务必看一眼。</div>
+      <div id="agentTabs" class="tabs"></div>
+      <pre id="agentDiff" class="diff meta">（有变更后在这里显示 diff）</pre>
+    </div>
+  </section>
+</div><!-- /page-agent -->
 </main>
 
 <script>
@@ -725,6 +790,7 @@ document.querySelectorAll("#pageTabs button").forEach((btn) => {
     $("page-db").hidden = page !== "db";
     $("page-layer").hidden = page !== "layer";
     $("page-rotate").hidden = page !== "rotate";
+    $("page-agent").hidden = page !== "agent";
   };
 });
 
@@ -1404,6 +1470,252 @@ document.querySelectorAll("#rotQuick button").forEach((b) => {
     invalidateRotatePreview("角度变了，请重新预览。");
   };
 });
+
+// ---- 页头模型下拉（v4.4.0）：智能体页签用这里选的模型 ----
+async function initModelSelect() {
+  const sel = $("modelSelect");
+  try {
+    const st = await api("/api/status");
+    const current = st.config.llm.model || "";
+    const lm = await api("/api/llm/models");
+    const models = lm.models || [];
+    if (!models.length) {
+      sel.innerHTML = "";
+      const o = document.createElement("option");
+      o.value = current; o.textContent = current || "（端点没有列出模型）";
+      sel.appendChild(o);
+      return;
+    }
+    sel.innerHTML = "";
+    models.forEach((m) => {
+      const o = document.createElement("option");
+      o.value = m; o.textContent = m;
+      if (m === current || m.split(":")[0] === current.split(":")[0]) o.selected = true;
+      sel.appendChild(o);
+    });
+    if (current && !sel.value) {
+      // 配置的模型不在端点列表里（没启动/名字不一致）：保留它但标注出来
+      const o = document.createElement("option");
+      o.value = current; o.textContent = current + "（配置值，端点未列出）";
+      sel.insertBefore(o, sel.firstChild);
+      sel.value = current;
+    }
+  } catch (_) { /* 拿不到状态就保持占位，不影响其它页签 */ }
+}
+
+$("modelSelect").onchange = async () => {
+  const sel = $("modelSelect");
+  const model = sel.value;
+  if (!model) return;
+  try {
+    const d = await api("/api/llm/model", {method: "POST", body: JSON.stringify({model})});
+    $("modelBadge").textContent = "模型：" + model + (d.model_available ? " 在线" : "（未探测到）");
+    if (!d.model_available) {
+      showError("已切到 " + model + "，但端点探测没找到它：\n" + (d.probe_reason || "") +
+        "\n（模型没启动？名字不一致？换一个下拉项试试）");
+    } else {
+      showError("");
+    }
+  } catch (e) {
+    showError("切换模型失败：\n" + e.message);
+    initModelSelect();
+  }
+};
+
+// ---- 智能体页签（v4.4.0）----
+// 会话在服务端后台线程里跑；这里只做三件事：启动/停止/轮询事件画时间线。
+// 轮询增量拉取（after=seq），页面刷新也不会把时间线刷重。
+let agentSession = null;
+let agentLastSeq = 0;
+let agentTimer = null;
+
+function agentEventLine(ev) {
+  switch (ev.event) {
+    case "turn_start":
+      return {cls: "agent-turn", text: `—— 第 ${ev.turn} 轮（${ev.mode === "json" ? "JSON 动作协议" : "工具调用"}）——`};
+    case "mode_fallback":
+      return {cls: "lv-warn", text: "! " + (ev.reason || "")};
+    case "notice":
+      return {cls: "lv-warn", text: "! " + (ev.message || "")};
+    case "model_text": {
+      const t = (ev.text || "").trim();
+      if (!t) return null;
+      return {cls: "lv-info", text: "模型：" + (t.length > 200 ? t.slice(0, 200) + "…" : t)};
+    }
+    case "tool_call": {
+      let args = ev.args;
+      if (typeof args === "string") { try { args = JSON.parse(args); } catch (_) { /* 保持原样 */ } }
+      const brief = (args && typeof args === "object") ? JSON.stringify(args) : String(args ?? "");
+      return {cls: "agent-call", text: `→ 工具 ${ev.name}(${brief.length > 160 ? brief.slice(0, 160) + "…" : brief})`};
+    }
+    case "tool_result":
+      return ev.ok
+        ? {cls: "agent-result-ok", text: `← ${ev.name} 完成`}
+        : {cls: "agent-result-err", text: `← ${ev.name} 被拒：${(ev.error || {}).message || "?"}`};
+    case "final":
+      return {cls: "lv-ok", text: "✔ " + ((ev.text || "").length > 300 ? ev.text.slice(0, 300) + "…" : ev.text || "")};
+    case "error":
+      return {cls: "lv-err", text: "× " + (ev.message || "会话出错")};
+    case "done":
+      return {cls: "lv-ok", text: ev.state === "pending_write" ? "会话结束：有变更等待写入" : "会话结束：暂存无变化"};
+    case "written":
+      return {cls: "lv-ok", text: "已写入：" + ev.out_dir};
+    default:
+      return null;
+  }
+}
+
+function renderAgentEvents(events) {
+  const box = $("agentTimeline");
+  events.forEach((ev) => {
+    const line = agentEventLine(ev);
+    if (!line) return;
+    const div = document.createElement("div");
+    div.className = line.cls;
+    div.textContent = `[${ev.ts || ""}] ${line.text}`;
+    box.appendChild(div);
+  });
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderAgentDiffs(diffs) {
+  const tabs = $("agentTabs"), pre = $("agentDiff");
+  tabs.innerHTML = "";
+  const names = Object.keys(diffs || {});
+  if (!names.length) {
+    pre.className = "diff meta";
+    pre.textContent = "（暂存还没有变化）";
+    return;
+  }
+  const show = (name) => {
+    const lines = (diffs[name] || "").split("\n").map(line => {
+      const esc = line.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+      if (line.startsWith("+++") || line.startsWith("---")) return `<span class="meta">${esc}</span>`;
+      if (line.startsWith("+")) return `<span class="add">${esc}</span>`;
+      if (line.startsWith("-")) return `<span class="del">${esc}</span>`;
+      return esc;
+    });
+    pre.className = "diff";
+    pre.innerHTML = lines.join("\n");
+  };
+  names.forEach((name, i) => {
+    const b = document.createElement("button");
+    b.textContent = name;
+    if (i === 0) b.className = "active";
+    b.onclick = () => {
+      [...tabs.children].forEach(x => x.className = "");
+      b.className = "active";
+      show(name);
+    };
+    tabs.appendChild(b);
+  });
+  show(names[0]);
+}
+
+function renderAgentSession(s) {
+  const stMap = {running: "运行中…", stopping: "正在停止…", pending_write: "有变更等待写入",
+                 done: "结束（无变更）", written: "已写入", stopped: "已停止", error: "出错"};
+  const rows = [
+    ["状态", stMap[s.state] || s.state || "?"],
+    ["模型", s.model || ""],
+    ["会话", s.id || ""],
+    ["变更文件", (s.changed_files || []).join("、") || "（无）"],
+  ];
+  if (s.written_to) rows.push(["写入位置", s.written_to]);
+  if (s.error) rows.push(["错误", s.error]);
+  $("agentSummary").innerHTML = rows.map(([k, v]) => `<b>${k}</b><span>${v}</span>`).join("");
+  $("agentFinal").textContent = s.final_text ? "最终答复：" + s.final_text : "";
+  const canWrite = s.state && s.state !== "running" && s.state !== "written"
+    && (s.changed_files || []).length > 0;
+  $("btnAgentWrite").disabled = !canWrite;
+  $("btnAgentStop").disabled = s.state !== "running";
+}
+
+function agentPoll() {
+  api("/api/agent/status?after=" + agentLastSeq).then((s) => {
+    agentSession = s;
+    agentLastSeq = s.last_seq || agentLastSeq;
+    renderAgentEvents(s.events || []);
+    renderAgentSession(s);
+    if (s.diffs) renderAgentDiffs(s.diffs);
+    if (s.state && s.state !== "running" && s.state !== "stopping") {
+      if (agentTimer) { clearInterval(agentTimer); agentTimer = null; }
+      $("btnAgentRun").disabled = false;
+      const msg = {
+        pending_write: "会话结束：看一眼 diff，没问题就点「写入输出目录」。",
+        done: "会话结束，暂存没有变化。",
+        stopped: "已停止（已做的修改还在暂存里，可以写入，也可以重新开始）。",
+        error: "会话出错：" + (s.error || "") + "。",
+        written: "已写入 " + (s.written_to || "") + "。",
+      }[s.state] || s.state;
+      $("agentStatusLine").textContent = msg;
+    }
+  }).catch(() => { /* 单次轮询失败不打断，下一轮再试 */ });
+}
+
+$("btnAgentRun").onclick = async () => {
+  showError("");
+  const source = $("agentSource").value.trim();
+  const task = $("agentTask").value.trim();
+  if (!source) { showError("请先填源目录。"); return; }
+  if (!task) { showError("请先写任务。"); return; }
+  $("btnAgentRun").disabled = true;
+  $("btnAgentWrite").disabled = true;
+  $("btnAgentStop").disabled = false;
+  $("agentTimeline").innerHTML = "";
+  agentLastSeq = 0; agentSession = null;
+  $("agentTabs").innerHTML = "";
+  $("agentDiff").className = "diff meta";
+  $("agentDiff").textContent = "（有变更后在这里显示 diff）";
+  $("agentSummary").innerHTML = '<span class="meta">启动中…</span>';
+  $("agentFinal").textContent = "";
+  $("agentStatusLine").textContent = "正在启动会话（探活模型 → 建暂存）…";
+  try {
+    await api("/api/agent/start", {method: "POST", body: JSON.stringify({source, task})});
+    $("agentStatusLine").textContent = "会话运行中…每一步工具调用都会出现在右侧时间线。";
+    if (agentTimer) clearInterval(agentTimer);
+    agentTimer = setInterval(agentPoll, 1500);
+    agentPoll();
+  } catch (e) {
+    showError("启动失败：\n" + e.message);
+    $("btnAgentRun").disabled = false;
+    $("btnAgentStop").disabled = true;
+    $("agentStatusLine").textContent = "启动失败。";
+  }
+};
+
+$("btnAgentStop").onclick = async () => {
+  try {
+    await api("/api/agent/stop", {method: "POST",
+      body: JSON.stringify({session_id: agentSession ? agentSession.session_id : ""})});
+    $("agentStatusLine").textContent = "已请求停止；等当前这一步做完就退出。";
+  } catch (e) {
+    showError("停止失败：\n" + e.message);
+  }
+};
+
+$("btnAgentWrite").onclick = async () => {
+  if (!agentSession) return;
+  showError("");
+  const btn = $("btnAgentWrite");
+  btn.disabled = true;
+  $("agentStatusLine").textContent = "正在写入…";
+  try {
+    const d = await api("/api/agent/write", {method: "POST",
+      body: JSON.stringify({session_id: agentSession.session_id,
+                            name: $("agentOutName").value.trim(), confirm: true})});
+    $("agentStatusLine").textContent = "已写入：" + d.out_dir +
+      "（" + (d.written || []).join("、") + "）";
+    agentPoll();
+  } catch (e) {
+    showError("写入失败：\n" + e.message);
+    btn.disabled = false;
+    $("agentStatusLine").textContent = "写入失败，暂存未动。";
+  }
+};
+
+$("btnPickAgentSource").onclick = () => pickDir("source", "agentSource", "btnPickAgentSource", "agentStatusLine");
+initModelSelect();
 
 refreshStatus();
 dbRefreshKeyStatus();

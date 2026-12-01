@@ -98,7 +98,10 @@ class LlmConfig:
 
     enabled: bool = True
     base_url: str = "http://127.0.0.1:11434/v1"
-    model: str = "qwen2.5-coder:7b"
+    # v4.4.0：默认模型从 qwen2.5-coder:7b 换成 qwen3.5:4b。
+    # 【为什么】coder 系列是"代码补全"取向，工具调用/智能体行为不是训练重点；
+    #          qwen3.5 小尺寸的 Agent 能力反而更好（见 docs/智能体.md 的选型说明）。
+    model: str = "qwen3.5:4b"
     api_key: str = "ollama"
     timeout: int = 120
     privacy: str = "strict"
@@ -257,6 +260,55 @@ def save_local_db_key(api_key: str) -> Path:
         os.chmod(LOCAL_CONFIG_FILE, 0o600)  # Windows 上常被忽略，失败不致命
     except OSError:
         pass
+    return LOCAL_CONFIG_FILE
+
+
+def save_local_llm_model(model: str) -> Path:
+    """把选中的模型名写进 vasp-prep.local.toml 的 [llm].model（本机文件，不入库）。
+
+    【做什么】网页"模型选择"下拉框选中后调用：即时生效（调用方同时改内存里的
+             CFG.llm.model），并持久化到本机私有配置，重启后仍然生效。
+    【为什么写 local 而不是主配置】vasp-prep.toml 是 git 跟踪的公共文件，
+             模型选择是"本机偏好"，写进去会污染提交历史；load() 本来就
+             用 local 文件逐键覆盖主配置（见 load()），所以重启后依然生效。
+    【实现】复用 save_local_db_key 的"单键替换/追加"套路：只动 [llm] 段的
+            model 一行，文件里其它行和注释原样保留。
+    """
+    model = (model or "").strip()
+    if not model or len(model) > 128 or any(c.isspace() for c in model):
+        raise ValueError("模型名不能为空，且不能含空白字符（长度 1-128）")
+    if LOCAL_CONFIG_FILE.exists():
+        lines = LOCAL_CONFIG_FILE.read_text(encoding="utf-8").splitlines()
+    else:
+        lines = []
+    in_llm = False
+    llm_start = -1
+    model_line = -1
+    insert_at = -1  # [llm] 段内"最后一个键行"之后
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_llm = (s == "[llm]")
+            if in_llm:
+                llm_start = i
+                insert_at = -1
+            continue
+        if not in_llm or not s or s.startswith("#"):
+            continue
+        insert_at = i + 1
+        if s.split("=")[0].strip() == "model":
+            model_line = i
+    new_line = f"model = {json.dumps(model)}"
+    if model_line >= 0:
+        lines[model_line] = new_line
+    elif llm_start >= 0:
+        lines.insert(insert_at if insert_at > llm_start else llm_start + 1, new_line)
+    else:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append("[llm]")
+        lines.append(new_line)
+    LOCAL_CONFIG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return LOCAL_CONFIG_FILE
 
 

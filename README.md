@@ -561,7 +561,7 @@ key 只用于请求头，不会写进 `SOURCE.json`。
   author  = {Ma, Junhao},
   title   = {vasp-prep: 自然语言驱动的 VASP 前处理工具},
   year    = {2026},
-  version = {4.5.0},
+  version = {4.6.0},
   url     = {https://github.com/J-H-Ma-log/vasp-prep},
   note    = {MIT License}
 }
@@ -777,3 +777,27 @@ confirm_remote = false # 远程端点必须显式确认知情
 api_key_env = "SILICONFLOW_API_KEY"
 top_k = 3
 ```
+
+## 21. 历史算例页（v4.6.0，把记忆库搬到网页上）
+
+顶部页签新增 **历史算例**：v4.5.0 建好的 embedding 记忆库（§20.3）现在
+有了网页入口——浏览、搜索、重建索引、一键复用，全部不碰命令行。
+
+- **状态行**：后端（ollama/siliconflow/off）、embedding 模型、库内条数
+  （按类型分）。`backend=off` 或端点不可用时显示"记忆库未启用"，只能
+  浏览历史不能语义搜索。
+- **浏览 / 搜索**：搜索框留空 = 按时间倒序列出记录；输入自然语言（如
+  「MoS2 层间旋转」）走向量检索，结果按相关度排序。类型下拉可只看
+  `case`（index_runs 索引出的算例）/ `tool_result`（智能体压缩丢的
+  工具全文）/ `session_summary`（会话总结）。
+- **重新索引**：一键扫 `runs/` 与 `batches/`，每个含 POSCAR 的目录提
+  "构成/晶格/INCAR 键"摘要入库；内容没变的算例靠文本哈希去重，反复点
+  不会膨胀；解析失败的目录跳过并计数。
+- **每条记录的操作**：算例记录带两个按钮——**打开目录**（资源管理器；
+  受限环境自动退回网页内目录视图）和**用智能体继续**（把该目录填进
+  智能体页的源目录、切过去、聚焦任务框——例如"基于这个算例把顶层
+  旋转 60° 再产出一个结果"）。
+
+接口：`GET /api/memory/stats`、`GET /api/memory/list?query=&kind=&k=&limit=`、
+`POST /api/memory/index`。安全边界不变：本页纯只读 + 索引写入记忆库，
+不碰 runs/ 与源目录里的任何文件。

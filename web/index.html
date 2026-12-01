@@ -30,7 +30,7 @@
   main { display: block; padding: 14px; }
   #page-single, #page-layer, #page-rotate, #page-agent { display: grid; grid-template-columns: 400px minmax(0, 1fr);
       gap: 14px; align-items: start; }
-  #page-batch, #page-db { display: grid; grid-template-columns: minmax(0, 1fr);
+  #page-batch, #page-db, #page-history { display: grid; grid-template-columns: minmax(0, 1fr);
       gap: 14px; align-items: start; }
   @media (max-width: 900px) {
     #page-single, #page-batch, #page-db, #page-layer, #page-rotate { grid-template-columns: 1fr; }
@@ -89,6 +89,14 @@
   tr.st-skip td { color: var(--dim); }
   /* 窄窗口下宽表格横向滚动，不把页面撑破 */
   #bTable, #layerTable, #rotateTable, #agentTable, #dbResults { overflow-x: auto; }
+
+/* 历史算例条目：一条记录一块，头部小字、正文、底部操作按钮 */
+.histItem { border-top: 1px solid #e8e8e8; padding: 10px 0; }
+.histItem:first-child { border-top: 0; padding-top: 2px; }
+.histItem .histHead { font-size: 12px; color: #777; margin-bottom: 4px; }
+.histItem .histText { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+.histItem .histFoot { margin-top: 6px; font-size: 12px; color: #777; overflow-wrap: anywhere; }
+.histItem .histFoot button { margin-right: 8px; }
   /* 智能体时间线里的工具调用行 */
   .agent-call { color: var(--accent); }
   .agent-result-ok { color: var(--ok); }
@@ -123,6 +131,7 @@
   <button data-page="layer">层间平移</button>
   <button data-page="rotate">层间旋转</button>
   <button data-page="agent">智能体</button>
+  <button data-page="history">历史算例</button>
 </nav>
 <div class="openbar">
   <button data-open="runs">查看 runs</button>
@@ -565,6 +574,46 @@
     </div>
   </section>
 </div><!-- /page-agent -->
+
+<div id="page-history" hidden>
+  <section class="card">
+    <h2>历史算例</h2>
+
+    <div class="meta" id="histStats">加载记忆库状态…</div>
+
+    <div class="row" style="align-items:flex-end">
+      <div style="flex:2 1 260px">
+        <label>语义搜索（用自然语言描述，如「MoS2 层间旋转」）</label>
+        <input id="histQuery" type="text" placeholder="留空 = 按时间浏览全部记录">
+      </div>
+      <div>
+        <label>类型</label>
+        <select id="histKind">
+          <option value="" selected>全部</option>
+          <option value="case">算例（index_runs）</option>
+          <option value="tool_result">智能体工具结果</option>
+          <option value="session_summary">智能体会话总结</option>
+        </select>
+      </div>
+      <div>
+        <label>&nbsp;</label>
+        <button id="btnHistSearch" type="button">搜索 / 刷新</button>
+        <button id="btnHistIndex" type="button">重新索引</button>
+      </div>
+    </div>
+
+    <div class="hint">向量库由本机 embedding 模型驱动（默认 Ollama <code>bge-m3</code>）；搜索需要模型在线。
+    「重新索引」扫描 <code>runs\</code> 与 <code>batches\</code> 里每个含 POSCAR 的目录提摘要入库——
+    内容没变的算例靠文本哈希去重，反复点不会让库膨胀。智能体会话里压缩丢弃的工具结果与最终总结也会进这个库。</div>
+
+    <div id="histStatusLine" class="meta"></div>
+  </section>
+
+  <section class="card">
+    <h2>记录</h2>
+    <div id="histResults"><div class="meta">加载中…</div></div>
+  </section>
+</div><!-- /page-history -->
 </main>
 
 <script>
@@ -800,6 +849,8 @@ document.querySelectorAll("#pageTabs button").forEach((btn) => {
     $("page-layer").hidden = page !== "layer";
     $("page-rotate").hidden = page !== "rotate";
     $("page-agent").hidden = page !== "agent";
+    $("page-history").hidden = page !== "history";
+    if (page === "history") histRefresh();
   };
 });
 
@@ -1769,6 +1820,148 @@ $("btnAgentResume").onclick = async () => {
 };
 
 $("btnPickAgentSource").onclick = () => pickDir("source", "agentSource", "btnPickAgentSource", "agentStatusLine");
+
+// ---- 历史算例（v4.6.0：向量库浏览 + 语义搜索 + 一键发起智能体） ----
+
+function renderHistStats(st) {
+  const s = st.stats || {};
+  const box = $("histStats");
+  if (!s.enabled) {
+    box.textContent = "记忆库未启用（[memory] backend=off 或端点不可用）；启用后重启 webui 生效，本页只能看历史不能搜索。";
+    return;
+  }
+  const kinds = Object.entries(s.by_kind || {}).map(([k, v]) => `${k} ${v}`).join("，");
+  box.textContent = `后端 ${st.backend} · 模型 ${s.model || "?"} · 共 ${s.total} 条` + (kinds ? `（${kinds}）` : "");
+}
+
+function renderHistResults(d) {
+  const box = $("histResults");
+  box.innerHTML = "";
+  const items = d.items || [];
+  if (!items.length) {
+    const empty = document.createElement("div");
+    empty.className = "meta";
+    empty.textContent = d.reason || "没有匹配的记录——试试「重新索引」。";
+    box.append(empty);
+    return;
+  }
+  for (const it of items) {
+    const div = document.createElement("div");
+    div.className = "histItem";
+
+    const head = document.createElement("div");
+    head.className = "histHead";
+    const meta = it.meta || {};
+    const bits = [];
+    if (it.score != null) bits.push(`相关度 ${it.score}`);
+    bits.push(it.kind);
+    if (it.ts) bits.push(it.ts);
+    if (it.session) bits.push(it.session);
+    head.textContent = bits.join(" · ");
+
+    const text = document.createElement("div");
+    text.className = "histText";
+    text.textContent = it.text;
+
+    const foot = document.createElement("div");
+    foot.className = "histFoot";
+    if (meta.dir) {
+      const btnOpen = document.createElement("button");
+      btnOpen.type = "button";
+      btnOpen.textContent = "打开目录";
+      btnOpen.onclick = () => openFolderPath(meta.dir);
+      const btnAgent = document.createElement("button");
+      btnAgent.type = "button";
+      btnAgent.textContent = "用智能体继续";
+      btnAgent.title = "把该目录填进智能体页的源目录，切过去补一句任务就能开始";
+      btnAgent.onclick = () => startAgentFromCase(meta.dir);
+      foot.append(btnOpen, btnAgent, document.createTextNode(meta.dir));
+    } else {
+      foot.textContent = "（会话内部记录，没有对应目录）";
+    }
+
+    div.append(head, text, foot);
+    box.append(div);
+  }
+}
+
+// 打开算例目录：后端调资源管理器；受限环境打不开就退回网页内目录视图
+async function openFolderPath(path) {
+  try {
+    const d = await api("/api/open?path=" + encodeURIComponent(path));
+    if (d.opened) {
+      $("openInfo").textContent = "已打开：" + d.path;
+    } else {
+      showDir(d.path);
+    }
+  } catch (e) {
+    showError("打开目录失败：\n" + e.message);
+  }
+}
+
+// 一键基于算例发起智能体：填源目录 → 切页签 → 聚焦任务框
+function startAgentFromCase(dir) {
+  $("agentSource").value = dir;
+  const tab = document.querySelector('#pageTabs button[data-page="agent"]');
+  if (tab) tab.click();
+  $("agentStatusLine").textContent = "已从历史算例填入源目录，写一句任务（例如「把顶层旋转 60° 再产出一个结果」）后点开始。";
+  $("agentTask").focus();
+}
+
+async function histList() {
+  const q = $("histQuery").value.trim();
+  const kind = $("histKind").value;
+  const qs = new URLSearchParams();
+  if (q) qs.set("query", q);
+  if (kind) qs.set("kind", kind);
+  try {
+    const d = await api("/api/memory/list?" + qs.toString());
+    renderHistResults(d);
+    $("histStatusLine").textContent = "";
+  } catch (e) {
+    $("histResults").innerHTML = "";
+    const empty = document.createElement("div");
+    empty.className = "meta";
+    empty.textContent = "读取失败：" + e.message;
+    $("histResults").append(empty);
+  }
+}
+
+async function histRefresh() {
+  try {
+    renderHistStats(await api("/api/memory/stats"));
+  } catch (e) {
+    $("histStats").textContent = "记忆库状态读取失败：" + e.message;
+  }
+  await histList();
+}
+
+$("btnHistSearch").onclick = () => histList();
+$("histQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") histList(); });
+$("histKind").onchange = () => histList();
+$("btnHistIndex").onclick = async () => {
+  const btn = $("btnHistIndex");
+  btn.disabled = true;
+  $("histStatusLine").textContent = "正在扫描 runs\\ 与 batches\\ 并向量化（模型首次加载可能要几秒）…";
+  try {
+    const d = await api("/api/memory/index", {method: "POST", body: JSON.stringify({})});
+    if (!d.enabled) {
+      $("histStatusLine").textContent = "记忆库未启用，什么都没入库。检查 [memory] 配置或模型端点。";
+    } else {
+      $("histStatusLine").textContent =
+        `扫描 ${d.scanned} 个算例，新存 ${d.stored} 条` +
+        (d.skipped_total ? `，跳过（解析失败）${d.skipped_total} 个` : "") +
+        `；库现在共 ${d.stats.total} 条。`;
+    }
+    await histRefresh();
+  } catch (e) {
+    $("histStatusLine").textContent = "";
+    showError("重建索引失败：\n" + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
 initModelSelect();
 
 refreshStatus();

@@ -331,5 +331,48 @@ class OpenStoreTests(Base):
         self.assertEqual(store.client.model, "bge-m3")
 
 
+# ---------------------------------------------------------------------------
+# 3b. list_recent —— 历史算例页"按时间浏览"
+# ---------------------------------------------------------------------------
+
+class ListRecentTests(Base):
+    def _store(self) -> VectorStore:
+        return VectorStore(self.tmp / "mem.sqlite3", FakeEmbedClient())
+
+    def test_browse_newest_first_no_score(self) -> None:
+        store = self._store()
+        store.remember("算例甲", kind="case")
+        store.remember("工具结果乙", kind="tool_result")
+        items, reason = store.list_recent()
+        self.assertIsNone(reason)
+        self.assertEqual([i["kind"] for i in items], ["tool_result", "case"])
+        self.assertTrue(all(i["score"] is None for i in items))
+        # 文本进 snippet；meta 至少是空 dict
+        self.assertEqual(items[0]["meta"], {})
+
+    def test_kinds_filter(self) -> None:
+        store = self._store()
+        store.remember("甲", kind="case")
+        store.remember("乙", kind="tool_result")
+        store.remember("丙", kind="session_summary")
+        items, reason = store.list_recent(kinds=["case", "session_summary"])
+        self.assertIsNone(reason)
+        self.assertEqual(sorted(i["kind"] for i in items),
+                         ["case", "session_summary"])
+
+    def test_degraded_store(self) -> None:
+        store = VectorStore(self.tmp / "mem2.sqlite3", None)
+        items, reason = store.list_recent()
+        self.assertEqual(items, [])
+        self.assertIn("未启用", reason)
+
+    def test_limit(self) -> None:
+        store = self._store()
+        for i in range(5):
+            store.remember(f"第 {i} 条")
+        items, _ = store.list_recent(limit=3)
+        self.assertEqual(len(items), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

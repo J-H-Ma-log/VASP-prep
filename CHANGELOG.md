@@ -1,8 +1,43 @@
-# 版本历史（v1 → v4.5.0）
+# 版本历史（v1 → v4.6.0）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v4.6.0 — 历史算例页：记忆库搬上网页（2026-12-01）
+
+**背景**：v4.5.0 的 embedding 记忆库只有命令行和智能体内部工具两个入口，
+用户在网页上看不到也用不上。历史算例模块的"地基"（向量库、索引、检索、
+隐私门）已就位，这一版把脸面建起来。
+
+**新增**
+
+- 网页顶部第 7 个页签 **历史算例**（`web/index.html` `#page-history`）：
+  库状态行（后端/模型/条数）、语义搜索框（留空 = 按时间浏览）、类型
+  过滤（case/tool_result/session_summary）、「重新索引」按钮；每条算例
+  记录带 **打开目录**（受限环境自动退回网页内目录视图）与
+  **用智能体继续**（填源目录 + 切页签 + 聚焦任务框）两个按钮——检索到
+  的历史直接变成下一步工作的起点。全部 DOM 用 `textContent` 构建
+  （记录文本是模型输出，不做 innerHTML 拼接）。
+- `memory.py`：`VectorStore.list_recent(kinds, limit)`——按时间倒序浏览
+  （无分数），降级库返回 `([], reason)`。
+- `webui.py` 三条路由：`GET /api/memory/stats`（嵌套 stats）、
+  `GET /api/memory/list`（query 语义检索 / 无 query 浏览）、
+  `POST /api/memory/index`（roots/limit 校验）；模块级
+  `_memory_store()` 单例（网页与智能体共用同一 sqlite 连接，测试可替换
+  `webui._MEMORY_STORE` 指向临时库）。
+
+**验证**
+
+- `test_memory` 增 `ListRecentTests` 4 项（倒序 / kinds 过滤 / 降级 /
+  limit）；`test_webui` 增 4 项（stats 形状 / 浏览+搜索+kind 过滤 /
+  index 校验与打桩——`index_runs` 打桩绝不碰用户真实库 / limit 非整数
+  400）。
+- 真机冒烟（本机 Ollama bge-m3 在线、库内 7 个算例）：stats/browse/
+  语义搜索「MoS2 层间旋转」→ MoS2 算例相关度 0.55+ 排前 / kind 过滤
+  全部通过。
+- 版本四处同步 4.6.0；README §21、docs/网页使用.md §14、
+  docs/记忆与历史.md §8、CHANGELOG 本节。
 
 ## v4.5.0 — 上下文预算、embedding 记忆与多结果会话（2026-12-01）
 

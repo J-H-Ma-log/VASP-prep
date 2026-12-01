@@ -31,12 +31,14 @@ from unittest import mock
 from vasp_core import service
 from vasp_core import webui
 from vasp_core import workspace as workspace_mod
+from vasp_core import memory as memory_mod
+from vasp_core.memory import VectorStore
 
 ROOT = Path(__file__).resolve().parent.parent
 
 # 真实双层 MoS2 样本（层间平移端点测试用）；理由同 test_service.py
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fixtures import MOS2_POSCAR  # noqa: E402
+from _fixtures import MOS2_POSCAR, FakeEmbedClient  # noqa: E402
 POSCAR_CU = """Cu fcc primitive
    1.00000000000000
      2.5527000000    0.0000000000    0.0000000000
@@ -659,6 +661,74 @@ class TestWeb(unittest.TestCase):
         status, data = self._post("/api/llm/model", {"model": "   "})
         self.assertEqual(status, 400)
         self.assertIn("模型名", data["error"])
+
+    # ---- 历史算例 /api/memory/* ----
+    def _fake_memory(self) -> VectorStore:
+        """把 webui 的记忆库单例指向临时库（Fake embedding，不联网）。"""
+        store = VectorStore(self.tmp / "mem.sqlite3", FakeEmbedClient())
+        old = webui._MEMORY_STORE
+        webui._MEMORY_STORE = store
+        self.addCleanup(setattr, webui, "_MEMORY_STORE", old)
+        return store
+
+    def test_memory_stats(self):
+        store = self._fake_memory()
+        store.remember("MoS2 算例", kind="case")
+        status, body = self._get("/api/memory/stats")
+        self.assertEqual(status, 200)
+        d = json.loads(body)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["stats"]["total"], 1)
+        self.assertEqual(d["stats"]["by_kind"], {"case": 1})
+        self.assertIn("backend", d)
+
+    def test_memory_list_browse_search_and_kind(self):
+        store = self._fake_memory()
+        store.remember("MoS2 旋转算例", kind="case", meta={"dir": r"X:\runs\a"})
+        store.remember("ENCUT 520 工具结果", kind="tool_result")
+        # 浏览（无 query）：按时间倒序，score 为空
+        status, body = self._get("/api/memory/list")
+        self.assertEqual(status, 200)
+        d = json.loads(body)
+        self.assertTrue(d["ok"])
+        self.assertEqual(len(d["items"]), 2)
+        self.assertIsNone(d["items"][0]["score"])
+        self.assertEqual(d["items"][0]["kind"], "tool_result")   # 最新在前
+        # 语义搜索：query 原样返回，hits 带分数
+        status, body = self._get("/api/memory/list?query="
+                                 + urllib.parse.quote("MoS2"))
+        d = json.loads(body)
+        self.assertEqual(d["query"], "MoS2")
+        self.assertTrue(d["items"])
+        self.assertIsNotNone(d["items"][0]["score"])
+        # kind 过滤
+        status, body = self._get("/api/memory/list?kind=case")
+        d = json.loads(body)
+        self.assertEqual([i["kind"] for i in d["items"]], ["case"])
+
+    def test_memory_index_validation_and_stub(self):
+        self._fake_memory()
+        # roots 形状不对 → 400（在调 index_runs 之前就拦下）
+        status, d = self._post("/api/memory/index", {"roots": "runs"})
+        self.assertEqual(status, 400)
+        self.assertIn("roots", d["error"])
+        # 成功路径：打桩 index_runs，绝不碰用户真实记忆库
+        stub = {"scanned": 3, "stored": 2, "skipped_total": 0,
+                "stats": {"total": 2, "by_kind": {"case": 2}},
+                "enabled": True, "items": []}
+        with mock.patch.object(memory_mod, "index_runs", return_value=stub):
+            status, d = self._post("/api/memory/index", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["scanned"], 3)
+        self.assertEqual(d["stored"], 2)
+
+    def test_memory_list_limit_must_be_int(self):
+        self._fake_memory()
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._get("/api/memory/list?limit=abc")
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("整数", ctx.exception.read().decode("utf-8"))
 
 
 if __name__ == "__main__":

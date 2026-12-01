@@ -15,6 +15,8 @@
     GET  /api/layers       层识别（只读）：?source=&axis=&method=&tol= → 层表
     GET  /api/llm/models   列出模型端点上的可用模型（模型下拉框用，只读）
     GET  /api/agent/status 智能体会话轮询：?after=序列号 → 事件增量 + diff
+    GET  /api/memory/stats 记忆库统计 + 端点状态（历史算例页头部，只读）
+    GET  /api/memory/list  ?query= 语义检索 / 不带 query 按时间浏览历史记录
     POST /api/preview      {source, output, text} → 读文件/理解/试算/diff
     POST /api/layer/preview {source, layers, shift, mode, axis, method, tol}
                            → 层间平移（结构化面板，不经自然语言理解）
@@ -24,6 +26,7 @@
     POST /api/agent/stop   {session_id} → 请求停止（下一个检查点生效）
     POST /api/agent/write  {session_id, name, confirm} → 用户点「写入」后落盘 runs/<名称>/
     POST /api/agent/resume {session_id, instruction} → 续接同一会话（v4.5.0 多结果）
+    POST /api/memory/index {roots?, limit?} → 重扫 runs/ 与 batches/ 建记忆索引
     POST /api/llm/model    {model} → 切换模型（存 local.toml + 立即生效）
     POST /api/write        {job_id, confirm:true} → 真正写入输出目录
     错误统一返回 {"ok": false, "error": "..."}，网页上直接显示。
@@ -55,6 +58,7 @@ from . import browse
 from . import config as config_mod
 from . import db as db_mod
 from . import llm as llm_mod
+from . import memory as memory_mod
 from . import paths as paths_mod
 from . import service
 from . import __version__
@@ -173,6 +177,27 @@ def _run_output_path(source: str, name: str) -> str:
     return str(candidate.resolve())
 
 
+# ---------------------------------------------------------------------------
+# 记忆库（历史算例页 + 智能体 search_history 共用）
+# ---------------------------------------------------------------------------
+
+_MEMORY_STORE = None
+
+
+def _memory_store():
+    """懒加载并缓存记忆库单例。
+
+    网页路由与智能体会话共用同一个 sqlite 连接（线程安全由 VectorStore
+    内部锁保证）；backend=off 或端点不可用时拿到的是降级库（检索返回
+    空列表 + reason），页面据此显示"记忆库未启用"。测试可直接替换
+    webui._MEMORY_STORE 指向临时库。
+    """
+    global _MEMORY_STORE
+    if _MEMORY_STORE is None:
+        _MEMORY_STORE = memory_mod.open_store(CFG.memory)
+    return _MEMORY_STORE
+
+
 def runtime_mode() -> dict:
     """判断当前进程是"普通启动"还是"受限环境（只能写程序目录）"。
 
@@ -222,7 +247,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/4.5.0"
+    server_version = "vasp-prep/4.6.0"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -384,6 +409,34 @@ class Handler(BaseHTTPRequestHandler):
                         tol=(float(tol_raw) if tol_raw else None))
                 table["ok"] = True
                 return self._json(200, table)
+            if path == "/api/memory/stats":
+                # 历史算例页头部：库统计 + 端点状态；绝不返回 key。
+                # stats 嵌套返回，网页 renderHistStats 直接读 stats.enabled。
+                store = _memory_store()
+                return self._json(200, {"ok": True,
+                                        "backend": CFG.memory.backend,
+                                        "stats": store.stats()})
+            if path == "/api/memory/list":
+                # 有 query 走语义检索（相关度排序）；没有就走"最近浏览"。
+                qs = parse_qs(urlparse(self.path).query)
+                query = (qs.get("query") or [""])[0].strip()
+                kind = (qs.get("kind") or [""])[0].strip()
+                kinds = [kind] if kind else None
+                try:
+                    k = int((qs.get("k") or ["8"])[0])
+                    limit = int((qs.get("limit") or ["50"])[0])
+                except ValueError:
+                    raise PrepError("k/limit 必须是整数")
+                store = _memory_store()
+                if query:
+                    items, reason = store.search(query, k=max(1, min(k, 50)),
+                                                 kinds=kinds)
+                else:
+                    items, reason = store.list_recent(kinds=kinds,
+                                                      limit=max(1, min(limit, 200)))
+                return self._json(200, {"ok": True, "query": query,
+                                        "items": items, "reason": reason,
+                                        "stats": store.stats()})
             if path == "/api/llm/models":
                 # 模型下拉框的数据源：只列名字，不鉴权、不返回 key。
                 return self._json(200, {"ok": True, **llm_mod.list_models(CFG)})
@@ -469,6 +522,23 @@ class Handler(BaseHTTPRequestHandler):
                         cfg=CFG, name=name or "layer_rotate",
                     )
                 return self._json(200, {"ok": True, "job": job.to_dict()})
+            if path == "/api/memory/index":
+                # 重新扫描 runs/ 与 batches/ 建索引（哈希去重，重复点不膨胀）。
+                roots = data.get("roots")
+                limit = data.get("limit")
+                if roots is not None:
+                    if (not isinstance(roots, list)
+                            or not all(isinstance(r, str) and r.strip() for r in roots)):
+                        raise PrepError("roots 必须是非空字符串列表（目录路径）")
+                if limit is not None and (isinstance(limit, bool)
+                                          or not isinstance(limit, int) or limit < 1):
+                    raise PrepError("limit 必须是正整数")
+                rep = memory_mod.index_runs(
+                    CFG.memory,
+                    roots=[Path(r.strip()) for r in roots] if roots else None,
+                    limit=limit)
+                rep["ok"] = True
+                return self._json(200, rep)
             if path == "/api/batch/preview":
                 root = str(data.get("root") or "").strip()
                 text = str(data.get("text") or "").strip()

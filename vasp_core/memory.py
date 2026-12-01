@@ -371,6 +371,41 @@ class VectorStore:
         scored.sort(key=lambda p: p[0], reverse=True)
         return [h for _, h in scored[:k]], None
 
+    def list_recent(self, *, kinds: list[str] | None = None,
+                    limit: int = 50) -> tuple[list[dict], str | None]:
+        """按时间倒序列出记录（不带分数）；reason 非 None 表示为何为空。
+
+        历史算例页"不搜索只浏览"用：最近写入的排最前。
+        """
+        if self.client is None:
+            return [], "记忆层未启用（backend=off 或端点不可用）"
+        limit = max(1, min(int(limit), 200))
+        with self._lock:
+            if kinds:
+                marks = ",".join("?" for _ in kinds)
+                rows = self._db.execute(
+                    f"SELECT id, kind, session, ts, text, meta_json FROM docs "
+                    f"WHERE kind IN ({marks}) ORDER BY ts DESC, id DESC LIMIT {limit}",
+                    list(kinds)).fetchall()
+            else:
+                rows = self._db.execute(
+                    f"SELECT id, kind, session, ts, text, meta_json FROM docs "
+                    f"ORDER BY ts DESC, id DESC LIMIT {limit}").fetchall()
+        out: list[dict] = []
+        for rid, kind, session, ts, text, meta_json in rows:
+            meta = {}
+            try:
+                meta = json.loads(meta_json or "{}")
+            except ValueError:
+                pass
+            head = text[:self.snippet_chars]
+            if len(text) > self.snippet_chars:
+                head += f"…（全文 {len(text)} 字符，id={rid}）"
+            out.append({"id": rid, "score": None, "kind": kind,
+                        "session": session, "ts": ts, "meta": meta,
+                        "text": head})
+        return out, None
+
     def stats(self) -> dict:
         with self._lock:
             total = self._db.execute("SELECT COUNT(*) FROM docs").fetchone()[0]

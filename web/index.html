@@ -2105,7 +2105,12 @@ function endpointPrefill() {
     $("llmApiKey").placeholder = "该配置已存 key（不回显），重填可覆盖";
   } else {
     $("llmApiKey").value = "";
-    $("llmApiKey").placeholder = "不回显；本地端点不用填";
+    // v4.8.1：云端预设本身不带 key——提示用户填了 key 再应用
+    const remote = !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i
+      .test(opt.dataset.baseUrl || "");
+    $("llmApiKey").placeholder = remote
+      ? "云端端点：在这里填 API key，点「应用」会一并保存"
+      : "不回显；本地端点不用填";
   }
 }
 
@@ -2123,8 +2128,14 @@ async function settingsLoad() {
     const d = await api("/api/llm/endpoints");
     fillEndpointSelect(d.endpoints || []);
     const cur = d.current || {};
-    $("llmCurrentLine").textContent =
-      `当前生效：${cur.base_url || "?"} · ${cur.model || "?"} · 隐私 ${cur.privacy || "?"}`;
+    let curLine = `当前生效：${cur.base_url || "?"} · ${cur.model || "?"} · 隐私 ${cur.privacy || "?"}`;
+    // 只有云端端点才谈 key；本地 Ollama 显示"key 未配置"反而误导
+    const curRemote = !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/i
+      .test(cur.base_url || "");
+    if (curRemote) {
+      curLine += ` · key ${cur.api_key_set ? "已配置" : "未配置（这就是 401 的原因）"}`;
+    }
+    $("llmCurrentLine").textContent = curLine;
   } catch (e) {
     $("llmCurrentLine").textContent = "读取端点列表失败：" + e.message;
   }
@@ -2170,7 +2181,8 @@ $("btnLlmApply").onclick = async () => {
   $("llmStatusLine").textContent = "正在应用…";
   try {
     const d = await api("/api/llm/endpoint", {method: "POST",
-      body: JSON.stringify({name: $("llmEndpoint").value})});
+      body: JSON.stringify({name: $("llmEndpoint").value,
+                            api_key: $("llmApiKey").value.trim()})});
     $("llmStatusLine").textContent =
       `已应用「${d.applied}」：${d.base_url} · ${d.model}` +
       (d.probe.available ? "（端点在线）" : `（注意：端点此刻不在线——${d.probe.reason}）`);

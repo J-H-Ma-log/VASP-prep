@@ -826,14 +826,40 @@ class TestSettings(TestWeb):
         self.assertEqual(status, 400)
         self.assertIn("模型名", d["error"])
 
+    def test_llm_test_remote_requires_key(self):
+        # v4.8.1：云端端点不填 key 直接 400 说清楚——不再拿 "ollama" 当 key
+        # 打出去吃一个莫名其妙的 401（用户实际踩过：DeepSeek 401）
+        status, d = self._post("/api/llm/test", {
+            "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat"})
+        self.assertEqual(status, 400)
+        self.assertIn("API key", d["error"])
+
+    def test_llm_test_remote_key_reaches_probe(self):
+        # 填了 key：probe 收到的配置里必须带这个 key（而不是占位的 ollama）
+        fake_probe = mock.MagicMock()
+        fake_probe.to_dict.return_value = {"available": True, "base_url": "x",
+                                           "elapsed_ms": 1, "reason": None,
+                                           "models": []}
+        with mock.patch.object(webui.llm_mod, "probe",
+                               return_value=fake_probe) as mocked:
+            status, d = self._post("/api/llm/test", {
+                "base_url": "https://api.deepseek.com/v1",
+                "model": "deepseek-chat", "api_key": "sk-test-1"})
+        self.assertEqual(status, 200)
+        self.assertTrue(d["available"])
+        pcfg = mocked.call_args[0][0]
+        self.assertEqual(pcfg.llm.api_key, "sk-test-1")
+
     def test_llm_endpoint_applies_and_persists(self):
         # probe 会打真实云端 URL——打桩，断言"应用"动作本身
         fake_probe = mock.MagicMock()
         fake_probe.to_dict.return_value = {"available": True, "base_url": "x",
                                            "elapsed_ms": 1, "reason": None,
                                            "models": []}
+        # v4.8.1：云端预设必须带 key（预设本身不带，key 框填了随应用落盘）
         with mock.patch.object(webui.llm_mod, "probe", return_value=fake_probe):
-            status, d = self._post("/api/llm/endpoint", {"name": "deepseek"})
+            status, d = self._post("/api/llm/endpoint", {
+                "name": "deepseek", "api_key": "sk-test-9"})
         self.assertEqual(status, 200)
         self.assertEqual(d["applied"], "deepseek")
         self.assertEqual(d["base_url"], "https://api.deepseek.com/v1")
@@ -841,10 +867,28 @@ class TestSettings(TestWeb):
         # 内存 CFG 立即生效
         self.assertEqual(webui.CFG.llm.base_url, "https://api.deepseek.com/v1")
         self.assertEqual(webui.CFG.llm.model, "deepseek-chat")
+        self.assertEqual(webui.CFG.llm.api_key, "sk-test-9")
         # 持久化到 local（tmp 目录），不碰仓库配置
         text = webui.config_mod.LOCAL_CONFIG_FILE.read_text(encoding="utf-8")
         self.assertIn("[llm]", text)
         self.assertIn("deepseek-chat", text)
+        self.assertIn("sk-test-9", text)   # key 也要落盘，否则下次启动又 401
+
+    def test_llm_endpoint_remote_requires_key(self):
+        # 不填 key 应用云端预设 → 400 直说（v4.7.0 会"成功"但 key 还是占位
+        # 的 ollama，之后每次智能体调用都 401——用户踩过的坑）
+        status, d = self._post("/api/llm/endpoint", {"name": "deepseek"})
+        self.assertEqual(status, 400)
+        self.assertIn("API key", d["error"])
+        # 本地预设不受影响：不填 key 照常应用（Ollama 不需要 key）
+        fake_probe = mock.MagicMock()
+        fake_probe.to_dict.return_value = {"available": True, "base_url": "x",
+                                           "elapsed_ms": 1, "reason": None,
+                                           "models": []}
+        with mock.patch.object(webui.llm_mod, "probe", return_value=fake_probe):
+            status, d = self._post("/api/llm/endpoint", {"name": "ollama-local"})
+        self.assertEqual(status, 200)
+        self.assertEqual(d["applied"], "ollama-local")
 
     def test_llm_endpoint_unknown_name(self):
         status, d = self._post("/api/llm/endpoint", {"name": "no-such"})

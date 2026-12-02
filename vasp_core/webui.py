@@ -292,7 +292,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/4.8.0"
+    server_version = "vasp-prep/4.8.1"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -491,7 +491,8 @@ class Handler(BaseHTTPRequestHandler):
                                         "endpoints": _merged_llm_profiles(CFG),
                                         "current": {"base_url": CFG.llm.base_url,
                                                     "model": CFG.llm.model,
-                                                    "privacy": CFG.llm.privacy}})
+                                                    "privacy": CFG.llm.privacy,
+                                                    "api_key_set": bool(CFG.llm.api_key)}})
             if path == "/api/memory/config":
                 # 设置页记忆模型卡：配置 + 库统计（只读 GET）。
                 return self._json(200, {"ok": True, "memory": _memory_public(),
@@ -730,6 +731,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise PrepError("端点地址必须以 http:// 或 https:// 开头")
                 if not model:
                     raise PrepError("请先填模型名")
+                # v4.8.1：云端端点没填 key 时直接说明——别拿 "ollama" 当
+                # key 打出去，那只会换来一个让人看不懂的 401。
+                if memory_mod.is_remote(base_url) and not api_key:
+                    raise PrepError(
+                        "这是云端端点：必须填 API key（本地 Ollama 不需要）。"
+                        "在「API key」框里填入服务方给的 key（一般 sk- 开头）再测。")
                 # probe 读的是 cfg.llm.*（完整 Config），所以要包一层 Config，
                 # 只换 llm 段——直接传 LlmConfig 会 AttributeError → 500。
                 probe_cfg = config_mod.Config(llm=config_mod.LlmConfig(
@@ -743,7 +750,10 @@ class Handler(BaseHTTPRequestHandler):
                 # 设置页"应用"：把选中的端点配置（预设或自定义 profile）设为
                 # 当前对话端点。运行中的智能体会话在 start 时已捕获自己的 cfg，
                 # 不受影响——切换只对之后新开的会话生效。
+                # v4.8.1：表单里的 key 框也一并接收——内置预设本身不带 key，
+                # 云端端点只靠预设是配不上的（key 框留空应用 = 换个地方 401）。
                 name = str(data.get("name") or "").strip()
+                form_key = str(data.get("api_key") or "").strip()
                 prof = next((p for p in _merged_llm_profiles(CFG) if p["name"] == name), None)
                 if prof is None:
                     raise PrepError(f"没有这个端点配置：{name}（先在设置页保存）")
@@ -751,7 +761,12 @@ class Handler(BaseHTTPRequestHandler):
                 model = prof["model"]
                 if not base_url or not model:
                     raise PrepError(f"端点配置 {name} 缺少地址或模型名，请先补全再应用")
-                api_key = prof["api_key"] if prof.get("api_key_set") else None
+                # key 优先级：profile 里存过的 > 表单里现填的 > 没有
+                api_key = (prof["api_key"] if prof.get("api_key_set") else "") or form_key or None
+                if memory_mod.is_remote(base_url) and not api_key:
+                    raise PrepError(
+                        f"端点「{name}」是云端地址但还没有 API key：在上方 key 框"
+                        f"填入后重新点「应用」（会一并保存），或点「存为自定义端点」。")
                 try:
                     config_mod.save_local_llm_endpoint(base_url, model, api_key)
                 except ValueError as exc:

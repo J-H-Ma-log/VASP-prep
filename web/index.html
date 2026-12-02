@@ -592,6 +592,7 @@
         <label>类型</label>
         <select id="histKind">
           <option value="" selected>全部</option>
+          <option value="task">我提交的任务</option>
           <option value="case">算例（index_runs）</option>
           <option value="tool_result">智能体工具结果</option>
           <option value="session_summary">智能体会话总结</option>
@@ -606,7 +607,8 @@
 
     <div class="hint">向量库由本机 embedding 模型驱动（默认 Ollama <code>bge-m3</code>）；搜索需要模型在线。
     「重新索引」扫描 <code>runs\</code> 与 <code>batches\</code> 里每个含 POSCAR 的目录提摘要入库——
-    内容没变的算例靠文本哈希去重，反复点不会让库膨胀。智能体会话里压缩丢弃的工具结果与最终总结也会进这个库。</div>
+    内容没变的算例靠文本哈希去重，反复点不会让库膨胀。智能体会话里压缩丢弃的工具结果与最终总结也会进这个库；
+    每次落盘 <code>runs\</code> 的那一刻，你提交的任务原话也会自动记一条（「我提交的任务」）。</div>
 
     <div id="histStatusLine" class="meta"></div>
   </section>
@@ -1955,15 +1957,22 @@ function renderHistResults(d) {
     const div = document.createElement("div");
     div.className = "histItem";
 
+    const meta = it.meta || {};
     const head = document.createElement("div");
     head.className = "histHead";
-    const meta = it.meta || {};
     const bits = [];
-    if (it.score != null) bits.push(`相关度 ${it.score}`);
-    bits.push(it.kind);
+    if (it.kind === "task") {
+      // 我提交的任务：一眼认出"这是我说的原话"，写入来源翻成中文
+      bits.push("📝 我提交的任务");
+      bits.push({recipe_write: "网页写入", batch_write: "批量写入",
+                 agent_write: "智能体写入"}[meta.label] || meta.label || "");
+    } else {
+      if (it.score != null) bits.push(`相关度 ${it.score}`);
+      bits.push(it.kind);
+    }
     if (it.ts) bits.push(it.ts);
     if (it.session) bits.push(it.session);
-    head.textContent = bits.join(" · ");
+    head.textContent = bits.filter(Boolean).join(" · ");
 
     const text = document.createElement("div");
     text.className = "histText";
@@ -1982,6 +1991,8 @@ function renderHistResults(d) {
       btnAgent.title = "把该目录填进智能体页的源目录，切过去补一句任务就能开始";
       btnAgent.onclick = () => startAgentFromCase(meta.dir);
       foot.append(btnOpen, btnAgent, document.createTextNode(meta.dir));
+    } else if (it.kind === "task") {
+      foot.textContent = "（这条任务记录没有对应目录）";
     } else {
       foot.textContent = "（会话内部记录，没有对应目录）";
     }

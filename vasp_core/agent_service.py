@@ -323,6 +323,13 @@ def write(session_id: str, name: str, cfg: Config) -> dict:
     session.state = "done"
     session.push({"event": "written", "out_dir": str(out_dir),
                   "files": written, "written_count": len(session.written_dirs)})
+    # v4.8.0：智能体落盘也算一次"提交的工作"——任务原话 + 产出目录进记忆库。
+    # start 里创建的记忆层不跨线程保存，这里按会话重建（open_store 有缓存）；
+    # backend=off 或库挂掉时 remember_task 收到 None/降级库都会静默跳过，
+    # 绝不影响写盘本身。
+    from .memory import remember_task
+    remember_task(_session_memory(session, cfg), session.task, dir=str(out_dir),
+                  source=session.source, name=cleaned, label="agent_write")
     return {"session_id": session.id, "written": written, "out_dir": str(out_dir),
             "written_count": len(session.written_dirs),
             "hint": "会话未结束：可继续输入新要求（如旋转 60°）后再写入下一个结果"}

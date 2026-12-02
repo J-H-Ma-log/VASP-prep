@@ -1,8 +1,46 @@
-# 版本历史（v1 → v4.7.0）
+# 版本历史（v1 → v4.8.0）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v4.8.0 — 历史里显示"我提交的任务"（2026-12-02）
+
+**背景**：历史算例页只显示结构摘要（case），"这是哪句话跑出来的"要靠
+猜；而且非智能体写盘（单文件 / 批量 / 层间平移 / 旋转）完全不进记忆库。
+用户明确要求：看到自己发出的工作原话；所有写入都记；排进现有列表，
+不另开卡片。
+
+**新增**
+
+- `memory.remember_task(store, text, *, dir, source, name, label)`：把
+  一次写盘成功的"任务原话 + 产出目录"记为 `kind=task`。store 为 None、
+  原话为空、**任何异常**（sqlite / embedding 断网）一律静默返回 None——
+  记忆层绝不影响写盘本身。meta 存库前统一 `str()` 归一（调用点常直接传
+  WindowsPath，sqlite 绑不了 Path 对象——首版就在这里静默失败过）。
+- 三个写盘钩子：`/api/write`（覆盖单文件 / 层间平移 / 旋转，label=
+  recipe_write）、`/api/batch/write`（batch_write）、
+  `agent_service.write()`（agent_write，走 `_session_memory` 重建库连接）。
+- 网页历史算例页：类型下拉新增「我提交的任务」；task 记录显示
+  「📝 我提交的任务 · 写入来源（中文）· 时间」，带 **打开目录** 与
+  **用智能体继续** 按钮。
+- `search_history` 工具 kind 枚举与说明补 `task`（智能体也能查"既往
+  提交过什么任务"）。
+- 探活报错文案 `llm._http_reason`：401/403 → "API key 无效或没填——云端
+  端点要填真实的 key（本地 Ollama 不需要 key）"；404 → "地址不对——检查
+  base_url 是否以 /v1 结尾"；probe() 与 list_models() 共用。用户在设置页
+  看到"HTTP 401（端点可能不是 OpenAI 兼容）"无法照着修，即此问题。
+
+**验证**
+
+- 新增 `tests/test_llm_messages.py` 4 项；`test_memory` 增
+  `RememberTaskTests` 3 项（共 29 项）；`test_webui` 增 2 项端到端：
+  `/api/write` 后 kind=task 可查（原话 / dir / label / source 全对 +
+  降级库不影响写入成功）、智能体写入后任务入库——Path 归一 bug 只有
+  这种"走 HTTP 再查库"的测试能抓到，单测传的都是字符串。
+- 全量 464 项无新增失败（基线仅剩 test_db 3 项：本机已配 MP key）。
+- 文档：README §21 补 task 说明、docs/记忆与历史.md 新增 §9、
+  docs/网页使用.md 新增 §14.1；版本四处同步 4.8.0。
 
 ## v4.7.0 — 设置页：云端模型与双模型同屏（2026-12-01）
 

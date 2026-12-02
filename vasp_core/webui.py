@@ -292,7 +292,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/4.7.0"
+    server_version = "vasp-prep/4.8.0"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -625,6 +625,12 @@ class Handler(BaseHTTPRequestHandler):
                     pv = batch_mod.write_batch(pv, force=bool(data.get("force")))
                 out = _batch_public(pv)
                 out["id"] = bid
+                # v4.8.0：批量落盘同样记任务原话 + 批次目录
+                memory_mod.remember_task(_memory_store(), str(pv.get("text") or ""),
+                                         dir=str(pv.get("batch_dir") or ""),
+                                         source=str(pv.get("root") or ""),
+                                         name=str(pv.get("name") or ""),
+                                         label="batch_write")
                 return self._json(200, {"ok": True, "batch": out})
             if path == "/api/db/download":
                 provider = str(data.get("provider") or "").strip()
@@ -837,6 +843,12 @@ class Handler(BaseHTTPRequestHandler):
                     job = service.write(jid, force=bool(data.get("force")))
                 out = job.to_dict()
                 out["written"] = True
+                # v4.8.0：写盘成功 = 一次"提交的工作"——任务原话 + 产出目录
+                # 进记忆库，历史算例页才能显示"我做过什么"。记忆层失败不影响写盘。
+                memory_mod.remember_task(_memory_store(), job.request,
+                                         dir=job.output, source=job.source,
+                                         name=Path(job.output).name,
+                                         label="recipe_write")
                 return self._json(200, {"ok": True, "job": out})
             # 带方法和路径：旧进程 + 新网页（网页每次从磁盘读、Python 路由只在
             # 启动时加载）时，用户能一眼看出"这个接口服务端不认识"，而不是

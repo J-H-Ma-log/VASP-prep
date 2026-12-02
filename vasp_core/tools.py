@@ -1169,8 +1169,9 @@ def search_history(args: dict, ctx: dict | None = None) -> dict:
         return {"query": query, "hits": [], "total": 0, "note": reason}
     return {"query": query, "hits": hits, "total": len(hits),
             "note": ("按语义相关度排序（score 越大越相关）；kind=case 是历史算例摘要"
-                     "（meta.dir 是算例目录），kind=tool_result 是本会话更早的工具"
-                     "结果全文，kind=session_summary 是既往会话的任务与结论")}
+                     "（meta.dir 是算例目录），kind=task 是既往写入时的任务原话，"
+                     "kind=tool_result 是本会话更早的工具结果全文，"
+                     "kind=session_summary 是既往会话的任务与结论")}
 
 
 # ---------------------------------------------------------------------------
@@ -1480,7 +1481,7 @@ _register(
         "k": {"type": "integer", "minimum": 1, "maximum": 8, "default": 3,
               "description": "返回条数（默认 3）"},
         "kind": {"type": "array", "items": {"type": "string",
-                 "enum": ["case", "tool_result", "session_summary", "note"]},
+                 "enum": ["task", "case", "tool_result", "session_summary", "note"]},
                  "description": "可选：限定检索类别"},
     }, ["query"]),
     search_history,

@@ -230,6 +230,41 @@ class VectorStoreTests(Base):
 
 
 # ---------------------------------------------------------------------------
+# 6. remember_task —— "我提交的任务"写入钩子（v4.8.0）
+# ---------------------------------------------------------------------------
+
+class RememberTaskTests(Base):
+    def _store(self) -> VectorStore:
+        return VectorStore(self.tmp / "t.sqlite3", FakeEmbedClient())
+
+    def test_stores_utterance_with_meta(self) -> None:
+        store = self._store()
+        r = memory_mod.remember_task(store, "扩成 3x3x1 加真空",
+                                     dir=r"X:\runs\MoS2", source=r"X:\materials\MoS2",
+                                     name="MoS2", label="recipe_write")
+        self.assertIsNotNone(r)
+        self.assertTrue(r["stored"])
+        hits, reason = store.search("扩成 3x3x1 真空", kinds=["task"])
+        self.assertIsNone(reason)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["kind"], "task")
+        self.assertEqual(hits[0]["meta"]["dir"], r"X:\runs\MoS2")
+        self.assertEqual(hits[0]["meta"]["label"], "recipe_write")
+        self.assertIn("任务：扩成 3x3x1", hits[0]["text"])
+
+    def test_none_store_and_blank_text_return_none(self) -> None:
+        self.assertIsNone(memory_mod.remember_task(None, "任何", dir="d"))
+        self.assertIsNone(memory_mod.remember_task(self._store(), "   ", dir="d"))
+
+    def test_never_raises_even_if_store_blows_up(self) -> None:
+        class Boom:
+            def remember(self, *a, **kw):
+                raise RuntimeError("库炸了")
+        self.assertIsNone(
+            memory_mod.remember_task(Boom(), "扩胞", dir=r"X:\runs\a"))
+
+
+# ---------------------------------------------------------------------------
 # 4. index_runs —— 历史算例索引
 # ---------------------------------------------------------------------------
 

@@ -561,7 +561,7 @@ key 只用于请求头，不会写进 `SOURCE.json`。
   author  = {Ma, Junhao},
   title   = {vasp-prep: 自然语言驱动的 VASP 前处理工具},
   year    = {2026},
-  version = {4.7.0},
+  version = {4.8.0},
   url     = {https://github.com/J-H-Ma-log/vasp-prep},
   note    = {MIT License}
 }
@@ -788,8 +788,12 @@ top_k = 3
   浏览历史不能语义搜索。
 - **浏览 / 搜索**：搜索框留空 = 按时间倒序列出记录；输入自然语言（如
   「MoS2 层间旋转」）走向量检索，结果按相关度排序。类型下拉可只看
-  `case`（index_runs 索引出的算例）/ `tool_result`（智能体压缩丢的
-  工具全文）/ `session_summary`（会话总结）。
+  `task`（**我提交的任务**，v4.8.0）/ `case`（index_runs 索引出的算例）/
+  `tool_result`（智能体压缩丢的工具全文）/ `session_summary`（会话总结）。
+- **我提交的任务（v4.8.0）**：每次往 `runs\` 落盘的那一刻——单文件 /
+  批量 / 层间平移 / 旋转 / 智能体写入——你提交的任务原话就会自动记一条
+  `kind=task`，带上产出目录与写入来源。历史列表里一眼看到"当时我说了
+  什么、结果在哪个文件夹"，不用再翻 runs 目录猜。
 - **重新索引**：一键扫 `runs/` 与 `batches/`，每个含 POSCAR 的目录提
   "构成/晶格/INCAR 键"摘要入库；内容没变的算例靠文本哈希去重，反复点
   不会膨胀；解析失败的目录跳过并计数。

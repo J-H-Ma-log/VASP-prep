@@ -82,6 +82,21 @@ def _get_json(url: str, timeout: float) -> dict:
     return json.loads(raw.decode("utf-8", errors="replace"))
 
 
+def _http_reason(exc: urllib.error.HTTPError) -> str:
+    """把探活遇到的 HTTP 状态码翻译成"用户能照着修"的一句话。
+
+    401/403 = key 问题；404 = 地址拼错（多半是漏了 /v1）；其余原样带码。
+    """
+    code = exc.code
+    if code in (401, 403):
+        return (f"HTTP {code}：API key 无效或没填——云端端点要填真实的 key"
+                f"（本地 Ollama 不需要 key）；请检查后重试")
+    if code == 404:
+        return (f"HTTP {code}：地址不对——检查 base_url 是否以 /v1 结尾"
+                f"（例如 https://api.deepseek.com/v1）")
+    return f"HTTP {code}（端点返回错误，确认地址与服务状态）"
+
+
 def probe(cfg: Config, timeout: float = 3.0, model: str | None = None) -> ProbeResult:
     """探测模型端点。
 
@@ -95,7 +110,7 @@ def probe(cfg: Config, timeout: float = 3.0, model: str | None = None) -> ProbeR
     try:
         data = _get_json(f"{base}/models", timeout=timeout)
     except urllib.error.HTTPError as exc:
-        return ProbeResult(False, base, reason=f"HTTP {exc.code}（端点可能不是 OpenAI 兼容）",
+        return ProbeResult(False, base, reason=_http_reason(exc),
                            elapsed_ms=int((time.time() - t0) * 1000))
     except Exception as exc:  # 连接拒绝/超时/DNS 全都归到这里
         return ProbeResult(False, base, reason=f"{type(exc).__name__}: {exc}",
@@ -129,7 +144,7 @@ def list_models(cfg: Config, timeout: float = 3.0) -> dict:
         data = _get_json(f"{base}/models", timeout=timeout)
     except urllib.error.HTTPError as exc:
         return {"available": False, "base_url": base, "models": [],
-                "reason": f"HTTP {exc.code}（端点可能不是 OpenAI 兼容）"}
+                "reason": _http_reason(exc)}
     except Exception as exc:  # 连接拒绝/超时/DNS
         return {"available": False, "base_url": base, "models": [],
                 "reason": f"{type(exc).__name__}: {exc}"}

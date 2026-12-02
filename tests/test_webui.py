@@ -147,6 +147,30 @@ class TestWeb(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("confirm", data["error"])
 
+    def test_write_records_task_in_memory(self):
+        # v4.8.0：落盘 runs\ 的那一刻，任务原话 + 产出目录进记忆库（kind=task），
+        # 历史算例页才有"我提交的任务"可看；记忆层失败绝不能让写入失败。
+        store = self._fake_memory()
+        status, data = self._post("/api/preview", {
+            "source": str(self.src), "name": "task_mem", "text": "扩成 2x2x1 记忆验证"})
+        self.assertEqual(status, 200, data)
+        job = data["job"]
+        status, data = self._post("/api/write", {"job_id": job["id"], "confirm": True})
+        self.assertEqual(status, 200, data)
+        hits, reason = store.search("扩成 2x2x1 记忆验证", kinds=["task"])
+        self.assertIsNone(reason)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["meta"]["dir"], job["output"])
+        self.assertEqual(hits[0]["meta"]["label"], "recipe_write")
+        self.assertEqual(hits[0]["meta"]["source"], str(self.src))
+        # 库挂掉（client=None 降级）也不影响写入成功
+        webui._MEMORY_STORE = VectorStore(self.tmp / "dead.sqlite3", None)
+        status, data = self._post("/api/preview", {
+            "source": str(self.src), "name": "task_mem2", "text": "ENCUT 520"})
+        status, data = self._post("/api/write", {"job_id": data["job"]["id"], "confirm": True})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["job"]["written"])
+
     def test_browse_endpoint(self):
         # 测试机可能没有可交互桌面，真弹窗会卡住；把函数换成假的，只验证路由与 JSON 形状。
         orig = webui.browse.pick_directory
@@ -538,6 +562,8 @@ class TestWeb(unittest.TestCase):
         # 端到端：start → 后台假循环改 INCAR → 轮询到 pending_write → 写入落盘
         mos2 = self._mos2_src("mos2agent")
         ws_box: dict = {}
+        # v4.8.0：写入钩子用同一个假记忆库（Fake embedding，不联网不落仓库）
+        fake_store = VectorStore(self.tmp / "agent_mem.sqlite3", FakeEmbedClient())
 
         def fake_run_agent(**kwargs):
             ws_box["ctx"] = kwargs["ctx"]
@@ -565,6 +591,9 @@ class TestWeb(unittest.TestCase):
             #   就是 vasp_core.workspace.create，读的是该模块的全局 AGENTS_TMP）
             mock.patch.object(workspace_mod, "AGENTS_TMP",
                               self.tmp / "agents_tmp"),
+            # agent_service._session_memory / start 里的 open_store 都指到假库
+            mock.patch.object(webui.agent_service, "open_store",
+                              lambda cfg: fake_store),
         ]
         for p in patches:
             p.start()
@@ -601,6 +630,12 @@ class TestWeb(unittest.TestCase):
         self.assertEqual(snap["written_dirs"][0]["out_dir"], str(out_dir))
         self.assertEqual(sorted(Path(f).name for f in snap["written_dirs"][0]["files"]),
                          ["INCAR", "POSCAR", "agent_report.md"])
+        # v4.8.0：智能体写入同样记任务原话（kind=task，dir=产出目录）
+        hits, reason = fake_store.search("ENCUT 调到 520", kinds=["task"])
+        self.assertIsNone(reason)
+        self.assertTrue(hits)
+        self.assertEqual(hits[0]["meta"]["dir"], str(out_dir))
+        self.assertEqual(hits[0]["meta"]["label"], "agent_write")
         # 写入后仍可续接：resume 是多结果工作流的关键入口
         status, data = self._post("/api/agent/resume", {
             "session_id": sid, "instruction": "把顶层旋转 60° 再产出一个结果"})

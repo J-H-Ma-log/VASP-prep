@@ -466,6 +466,31 @@ def open_store(cfg: MemoryConfig, *, path: Path | None = None,
 # 历史算例索引（历史算例模块的地基）
 # ---------------------------------------------------------------------------
 
+def remember_task(store, text: str, *, dir: str, source: str = "",
+                  name: str = "", label: str = "") -> dict | None:
+    """把一次"用户提交的工作"（任务原话 + 产出目录）存进记忆库。
+
+    【什么时候调】所有写盘成功之后：单文件/批量/层间平移/旋转走
+        /api/write 与 /api/batch/write，智能体走 agent_service.write——
+        每个调用点都知道用户的原话和落盘目录。
+    【为什么吞掉所有异常】记忆层是锦上添花：库挂了/没启用/端点断了，
+        都不能影响写盘本身。失败返回 None，成功返回 remember() 的结果。
+    """
+    if store is None or not text or not str(text).strip():
+        return None
+    # 全部转 str：调用点常直接传 Path（job.output / ws 目录），sqlite/json
+    # 都绑不了 WindowsPath——存库前统一归一成字符串。
+    meta = {"dir": str(dir) if dir else "",
+            "source": str(source) if source else "",
+            "name": str(name) if name else "",
+            "label": str(label) if label else ""}
+    try:
+        return store.remember(f"任务：{text}", kind="task", session="write",
+                              meta={k: v for k, v in meta.items() if v})
+    except Exception:  # noqa: BLE001 - 见上：记忆层绝不拖垮写盘
+        return None
+
+
 def _case_text(case_dir: Path, rel: str) -> str | None:
     """把一个算例目录压成一段可检索文本；解析失败返回 None（跳过）。"""
     from .incar import incar_dict, parse_incar

@@ -1,8 +1,59 @@
-# 版本历史（v1 → v4.9.0）
+# 版本历史（v1 → v5.0.0）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v5.0.0 — 算法套件：按算法批量产出算例目录（2026-12-03）
+
+**背景**：v6 路线图第二块拼图（全能版）。滑移铁电结合能对比要手排
+十几个色散修正算例：IVDW 与 optPBE 的键组互斥（忘注释 IVDW = 白跑）、
+vdW-DF 家族要拷 vdw_kernel.bindat、POTCAR 段序要跟 POSCAR 一致、
+有的算法要 CONTCAR 反复迭代。用户给出了 BN-input 的手工样板
+（`BN-序号-算法` 目录、五件套 + kernel + sub.sh），要求程序化复刻；
+并拍板：不止样板里的 20 个——**所有 IVDW 合法值和对应计算包都要支持**，
+迭代规则程序内置默认 + 用户可改，sub.sh 模板原样拷贝。
+
+**新增**
+
+- `vasp_core/algorithms.py`（新，~420 行）：
+  - `Algorithm` 注册表（23 个）：15 个 IVDW 系（合法值程序化生成）+
+    8 个具名（optPBE/optB86b/optB88/vdW-DF/vdW-DF2/rev-vdW-DF2/
+    SCAN+rVV10/PBE，键组取 VASP wiki 标准值）；`resolve_algo` 大小写
+    宽容别名；`available_algorithms`。
+  - `apply_algorithm`：注释 IVDW（comment_keys）→ 写算法键组 → 迭代
+    说明；基线没有 IVDW 也补说明行（BN 的 `#   IVDW = 11` 风格）。
+  - `run_algorithm_set`：源 POSCAR + 可选 ops（扩胞/层间旋转…）→ 每算法
+    一个 `<前缀>-<序号>-<key>` 目录：POSCAR/INCAR/KPOINTS(默认 20 20 1)/
+    POTCAR+spec（复用赝势匹配引擎）/sub.sh 模板拷贝/vdw_kernel.bindat/
+    ITERATION.md（迭代轮数>1 时）；目录已存在拒绝；单算例失败不中断。
+  - CLI `python -m vasp_core.algorithms <源> --algos a,b|--all [--out
+    --prefix --ops-json --kpoints --iterations 算法=N --dry-run]`。
+- `vasp_core/incar.py`：INCAR_TYPES 加 7 键（LUSE_VDW/AGGAC/PARAM1/
+  PARAM2/ZAB_VDW/BPARAM/METAGGA，现 53 键）；GGA 枚举加 MK/ML/RE；
+  **DANGEROUS_KEYS 移出 GGA/METAGGA/LUSE_VDW**（算法表要固定写这些键，
+  智能体也要能改）；新 `comment_keys(lines, keys)`（幂等注释）。
+- `vasp_core/config.py`：`AlgorithmsConfig`（`[algorithms].package_dir`）。
+- `vasp_core/service.py`：`algorithms_list` / `run_algorithms_service`。
+- `vasp_core/webui.py`：`GET /api/alg/list`、`POST /api/alg/run`
+  （confirm 闸，成功记入历史算例「我提交的任务」）。
+- 网页第 10 页签「算法套件」：算法勾选（IVDW 系/具名系两组）+ 前缀 +
+  K 点 + 计算包目录 + 结果表（目录/算法/状态/文件/issues）。
+- 智能体工具 `list_algorithms`（只读）与 `run_algorithms`（confirm 闸，
+  支持 ops 与 iterations 覆盖）→ 工具表 19 → 21；vasp_mcp selftest 同步。
+- 文档：README §24、docs/算法套件.md（新）。
+
+**验证**
+
+- `tests/test_algorithms.py` 32 项：注册表/apply_algorithm（注释、键组、
+  迭代说明）/comment_keys 幂等与新键校验/批量产出 BN 风格目录/POTCAR
+  缺元素不中断/sub.sh 缺失只 WARN/重跑拒绝/dry-run/迭代覆盖/tools 21/
+  webui /api/alg/* 端到端。
+- test_tools/test_agent_tools/test_mcp selftest 同步 21；全量 517 项仅剩
+  test_db 3 项基线失败（本机已配 MP key），零新增。
+- 冒烟（迷你库 + 双层 MoS2）：`ivdw-11 + optpbe + scan-rvv10` 三目录
+  产出齐全；optPBE 的 INCAR IVDW 已注释、kernel 就位；SCAN 的
+  ITERATION.md 写明两轮迭代；重跑拒绝；dry-run 不落盘。
 
 ## v4.9.0 — 赝势匹配：POSCAR ↔ 赝势库自动配对（2026-12-03）
 

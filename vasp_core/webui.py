@@ -15,6 +15,7 @@
     GET  /api/layers       层识别（只读）：?source=&axis=&method=&tol= → 层表
     GET  /api/pp/status    赝势库状态（匹配页头部，只读）
     GET  /api/pp/match     POSCAR ↔ 赝势库匹配（只读）：?source=&lib=&map=Mo=Mo_sv
+    GET  /api/alg/list     内置算法清单（算法套件页下拉，只读）
     GET  /api/llm/models   列出模型端点上的可用模型（模型下拉框用，只读）
     GET  /api/llm/endpoints 设置页端点列表：预设 + 自定义 profile（不含 key）
     GET  /api/memory/config 设置页记忆层配置 + 库统计（只读）
@@ -39,6 +40,8 @@
                            → 应用记忆层配置（重建记忆库单例）
     POST /api/memory/test  {backend?, model?, ...} → 记忆层"测试连接"（dims/延迟）
     POST /api/pp/write     {source, out_dir, lib?, mapping?, confirm} → 拼写 POTCAR
+    POST /api/alg/run      {source, out_root, algos[], prefix?, kpoints?, iterations?,
+                            package_dir?, confirm} → 批量产出算例目录（算法套件）
     POST /api/write        {job_id, confirm:true} → 真正写入输出目录
     错误统一返回 {"ok": false, "error": "..."}，网页上直接显示。
 
@@ -295,7 +298,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/4.9.0"
+    server_version = "vasp-prep/5.0.0"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -479,6 +482,9 @@ class Handler(BaseHTTPRequestHandler):
                                                      cfg=CFG)
                 # 不覆盖 m["ok"]：缺元素时匹配表自带 ok=False，网页据此锁掉写入按钮
                 return self._json(200, m)
+            if path == "/api/alg/list":
+                # 算法套件页下拉：内置算法清单（v5.0.0，只读）。
+                return self._json(200, {"ok": True, **service.algorithms_list()})
             if path == "/api/memory/stats":
                 # 历史算例页头部：库统计 + 端点状态；绝不返回 key。
                 # stats 嵌套返回，网页 renderHistStats 直接读 stats.enabled。
@@ -892,6 +898,39 @@ class Handler(BaseHTTPRequestHandler):
                         source, lib, out_dir, mapping=mapping,
                         overwrite=bool(data.get("overwrite")), cfg=CFG)
                 return self._json(200, {"ok": True, **w})
+            if path == "/api/alg/run":
+                # 算法套件 → 批量产出算例目录（写盘动作）：confirm 闸 + 绝不覆盖
+                # 已有算例目录；ops 结构化变换暂只留接口（v6 智能体用）。
+                source = str(data.get("source") or "").strip()
+                out_root = str(data.get("out_root") or "").strip()
+                algos = data.get("algos") or []
+                if not source or not out_root:
+                    raise PrepError("请填源目录（或 POSCAR 路径）和输出根目录")
+                if not isinstance(algos, list) or not algos:
+                    raise PrepError("请至少选择一个算法（algos）")
+                if not data.get("confirm"):
+                    raise PrepError("运行算法套件需要 confirm=true（网页上就是那次点击）")
+                if ".." in out_root:
+                    raise PrepError("输出根目录不允许包含 ..")
+                iterations = {str(k): int(v) for k, v in
+                              (data.get("iterations") or {}).items()} or None
+                with _PREP_LOCK:
+                    r = service.run_algorithms_service(
+                        source, out_root, [str(a) for a in algos],
+                        prefix=str(data.get("prefix") or "case"),
+                        kpoints=(str(data["kpoints"])
+                                 if data.get("kpoints") else None),
+                        iterations=iterations,
+                        package_dir=(str(data["package_dir"]).strip()
+                                     if data.get("package_dir") else None),
+                        cfg=CFG)
+                # 一次批量产出 = 一条"提交的工作"记录（历史算例页）
+                memory_mod.remember_task(_memory_store(),
+                                         "算法套件：" + ", ".join(str(a) for a in algos),
+                                         dir=r["out_root"], source=source,
+                                         name=Path(r["out_root"]).name,
+                                         label="algorithm_run")
+                return self._json(200, {"ok": True, **r})
             if path == "/api/write":
                 jid = str(data.get("job_id") or "")
                 if not data.get("confirm"):

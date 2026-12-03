@@ -52,7 +52,13 @@ INCAR_TYPES: dict[str, dict[str, Any]] = {
     "NCORE":   {"type": "int", "range": (1, 256)},
     "NPAR":    {"type": "int", "range": (1, 256)},
     "KPAR":    {"type": "int", "range": (1, 256)},
-    "GGA":     {"type": "enum", "enum": ["PE", "PS", "CA", "RP", "AM05", "BO", "OR"]},
+    "GGA":     {"type": "enum",
+                "enum": ["PE", "PS", "CA", "RP", "AM05", "BO", "OR",
+                         # vdW-DF 家族交换关联（v5.0.0 算法套件用）：
+                         #   MK=optB86b/optB88/vdW-DF2/rev-vdW-DF2 的交换，
+                         #   OR=optPBE，RE=vdW-DF，ML=vdW-DF2 另一等价写法
+                         "MK", "ML", "RE"],
+                "note": "交换关联泛函；vdW-DF 系算法会与 LUSE_VDW 搭配"},
     "AMIX":    {"type": "float", "range": (0.01, 1.0)},
     "BMIX":    {"type": "float", "range": (0.001, 5.0)},
     "ISYM":    {"type": "int", "enum": [0, 1, 2, 3]},
@@ -76,13 +82,28 @@ INCAR_TYPES: dict[str, dict[str, Any]] = {
     #   但它又是科学选择（用哪种色散），所以规则是"必须你明确点名才写"（见 EXPLICIT_KEYS）。
     "IVDW":    {"type": "int", "enum": [0, 1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 20, 21, 202, 263],
                 "note": "vdW 色散校正方法；11=D3 零阻尼，12=D3(BJ)，20=TS，202=MBD"},
+    # vdW-DF / METAGGA 家族（v5.0.0 算法套件）：这些键与 IVDW 互斥——
+    # 用 non-IVDW 色散时 IVDW 必须注释掉。类型齐了模型才有"改每一个量"的能力。
+    "LUSE_VDW": {"type": "bool", "note": "启用 vdW-DF 类非局域关联；与 IVDW 互斥"},
+    "AGGAC":   {"type": "float", "range": (0.0, 1.0), "note": "vdW-DF 的 GGA 关联混合系数（通常 0.0）"},
+    "PARAM1":  {"type": "float", "range": (0.0, 10.0), "note": "vdW-DF 变体参数（optB86b/optB88/vdW-DF2 系）"},
+    "PARAM2":  {"type": "float", "range": (0.0, 10.0), "note": "vdW-DF 变体参数"},
+    "ZAB_VDW": {"type": "float", "range": (-10.0, 10.0), "note": "vdW-DF2 的 slater 径向变分参数（-1.8867）"},
+    "BPARAM":  {"type": "float", "range": (0.0, 100.0), "note": "rVV10 的 b 参数（SCAN+rVV10 用 15.7）"},
+    "METAGGA": {"type": "enum",
+                "enum": ["SCAN", "R2SCAN", "MBJ", "R2SCANL", "MS0", "M06L", "TPSS", "RTPSS", "M06LX", "CM05P", "GGA_A"],
+                "note": "meta-GGA 泛函；SCAN+rVV10 = METAGGA=SCAN 配 LUSE_VDW"},
 }
 
-# 危险键：任何情况下都不自动写，只提示人工
+# 危险键：任何情况下都不自动写，只提示人工。
+# 【v5.0.0 调整】GGA / METAGGA / LUSE_VDW 移出危险键：用户要求"模型对
+# INCAR 每一个可修改的量都有修改能力"，且算法套件（algorithms.py）按
+# 固定表写这些键；类型已定义（enum/bool/float）即可控。真正要人盯着的
+# 仍是 DFT+U 与电荷/杂化参数。
 DANGEROUS_KEYS = {
     "LDAU", "LDAUTYPE", "LDAUL", "LDAUU", "LDAUJ", "LDAUPRINT",
-    "NELECT", "NELMIN", "LHFCALC", "AEXX", "HFSCREEN", "METAGGA",
-    "VDW_RADIUS", "VDW_SCALING", "LUSE_VDW", "GGA",
+    "NELECT", "NELMIN", "LHFCALC", "AEXX", "HFSCREEN",
+    "VDW_RADIUS", "VDW_SCALING",
 }
 
 # 显式键：只有用户原话里明确提到（"加 D3 修正"/"IVDW=12"）才允许写；
@@ -211,6 +232,26 @@ def upsert(lines: list[Line], key: str, value: str, reason: str = "override") ->
             return lines, Change(ku, old, value, reason)
     lines.append(Line(ku, value, f"{ku} = {value}", True))
     return lines, Change(ku, "(不存在)", value, reason)
+
+
+def comment_keys(lines: list[Line], keys: Iterable[str],
+                 reason: str = "comment-out") -> tuple[list[Line], list[Change]]:
+    """把指定键的参数行注释掉（保留原值，方便人看它"曾经是什么"）。
+
+    典型用途：vdW-DF 系算法要求 IVDW 变成注释——BN-input 的 INCAR 里
+    就是 `#   IVDW = 11`。已注释的行跳过（幂等）；不存在的键也跳过
+    （没有可注释的东西，不算错误）。
+    """
+    want = {k.upper() for k in keys}
+    changes: list[Change] = []
+    for i, ln in enumerate(lines):
+        if ln.key is None or ln.key.upper() not in want:
+            continue
+        old = f"{ln.key} = {ln.value}"
+        new_raw = "#" + ln.raw          # 原样前置 #，保留缩进与行内注释
+        lines[i] = Line(None, None, new_raw, True)
+        changes.append(Change(ln.key.upper(), old, new_raw.strip(), reason))
+    return lines, changes
 
 
 # ---------------------------------------------------------------------------

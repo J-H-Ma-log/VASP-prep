@@ -561,7 +561,7 @@ key 只用于请求头，不会写进 `SOURCE.json`。
   author  = {Ma, Junhao},
   title   = {vasp-prep: 自然语言驱动的 VASP 前处理工具},
   year    = {2026},
-  version = {4.9.0},
+  version = {5.0.0},
   url     = {https://github.com/J-H-Ma-log/vasp-prep},
   note    = {MIT License}
 }
@@ -849,3 +849,27 @@ top_k = 3
 - **三个入口**：网页页签、`python -m vasp_core.potcar <POSCAR或目录>
   [--lib] [--write] [--out] [--map 元素=TITEL]`、智能体工具
   match_potcar / write_potcar。
+
+## 24. 算法套件（v5.0.0，按算法批量产出算例目录）
+
+顶部页签新增 **算法套件**：勾一批算法，一键为每个算法产出一个"能直接
+上超算"的算例目录（`<前缀>-001-<算法名>`），复刻你手排 BN-input 的流程。
+详细说明见 [docs/算法套件.md](docs/算法套件.md)。
+
+- **两类算法**（内置注册表，可继续加）：
+  - **IVDW 系**（全部 15 个合法值 0/1/2/3/4/10/11/12/13/14/15/20/21/202/263）：
+    直接写 `IVDW = N`，无需计算包；
+  - **具名系**：optPBE、optB86b、optB88、vdW-DF、vdW-DF2、rev-vdW-DF2、
+    SCAN+rVV10、PBE——**自动把 IVDW 注释掉**（两者互斥，BN 的 INCAR 就是
+    这个风格），换 `GGA/METAGGA + LUSE_VDW + 参数` 键组，并从计算包目录
+    拷 `vdw_kernel.bindat`（PBE 不带）。
+- **每目录五件套**：POSCAR（可叠加结构 ops，如扩胞/层间旋转）+ INCAR +
+  KPOINTS（默认 20 20 1）+ POTCAR/POTCAR.spec（赝势匹配引擎自动拼写，
+  缺元素只标 ERROR 不中断其他算例）+ sub.sh（源目录放好提交脚本模板就
+  原样拷贝）。迭代轮数 >1 的算法（如 SCAN+rVV10 建议 2 轮）额外写
+  ITERATION.md（cp CONTCAR POSCAR 再算的操作说明）。
+- **入口**：网页页签（算法勾选 + 前缀 + K 点 + 计算包目录）、
+  `python -m vasp_core.algorithms <源> --algos a,b [--out --prefix --ops-json
+  --kpoints --iterations 算法=N]`、智能体工具 list_algorithms / run_algorithms。
+- **安全**：目录已存在一律拒绝（绝不覆盖）；整个批量产出 confirm 闸；
+  写盘成功记入历史算例页「我提交的任务」。

@@ -580,6 +580,41 @@ def write_potcar_service(source: str, lib_root: str | None, out_dir: str, *,
     return result
 
 
+# ---------------------------------------------------------------------------
+# 算法套件（v5.0.0）：批量产出算例目录
+# ---------------------------------------------------------------------------
+
+def algorithms_list() -> dict:
+    """内置算法清单（网页下拉与智能体 list_algorithms 共用）。"""
+    from .algorithms import available_algorithms
+    return {"algorithms": available_algorithms()}
+
+
+def run_algorithms_service(source: str, out_root: str, algos: list[str], *,
+                           prefix: str = "case",
+                           ops: list[dict] | None = None,
+                           kpoints: str | None = None,
+                           iterations: dict[str, int] | None = None,
+                           package_dir: str | None = None,
+                           lib_root: str | None = None,
+                           cfg: Config | None = None) -> dict:
+    """批量产出算例目录。写盘动作，调用方自己把关 confirm。"""
+    cfg = cfg or config_mod.load()
+    from .algorithms import run_algorithm_set
+    results = run_algorithm_set(
+        source, out_root, algos=algos, prefix=prefix, ops=ops,
+        kpoints=kpoints,
+        cfg=cfg, iterations_map=iterations, package_dir=package_dir,
+        lib_root=lib_root)
+    n_ok = sum(1 for r in results if r.get("ok"))
+    return {"out_root": str(Path(out_root)), "n_cases": len(results),
+            "n_ok": n_ok,
+            "summary": (f"产出 {n_ok}/{len(results)} 个算例目录"
+                        + ("，全部成功" if n_ok == len(results)
+                           else "，部分失败（看 issues）")),
+            "results": results}
+
+
 def _cleanup_old_jobs(max_jobs: int = 10) -> None:
     """只保留最近 max_jobs 个预览，避免舞台目录越堆越大（单线程内调用）。"""
     if len(_JOBS) <= max_jobs:

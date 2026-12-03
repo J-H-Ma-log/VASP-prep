@@ -1597,6 +1597,106 @@ _register(
 )
 
 
+def list_algorithms(args: dict) -> dict:
+    """内置算法套件清单（只读）：IVDW 全表 + vdW-DF/SCAN 系。"""
+    from .algorithms import available_algorithms
+    return {"ok": True, "tool": "list_algorithms",
+            "algorithms": available_algorithms(),
+            "hint": "用 run_algorithms 批量产出算例目录；算法名大小写宽容"}
+
+
+def run_algorithms(args: dict) -> dict:
+    """按算法套件批量产出算例目录（写盘！confirm=true 才执行）。
+
+    每个算法一个目录（POSCAR/INCAR/KPOINTS/POTCAR/sub.sh/kernel）；
+    单个算法失败不中断其他算法；绝不覆盖已存在的算例目录。
+    """
+    if not args.get("confirm"):
+        raise ToolError("write-not-confirmed",
+                        "run_algorithms 会写用户磁盘（每个算法一个目录）："
+                        "必须 confirm=true（先用 list_algorithms 报清单让人确认）")
+    source = str(args["source"]).strip()
+    if not source:
+        raise ToolError("invalid-input", "source 不能为空：给含 POSCAR 的源目录",
+                        field="source")
+    algos = args.get("algos")
+    if not isinstance(algos, list) or not algos:
+        raise ToolError("invalid-input",
+                        "algos 必须是非空列表，如 ['ivdw-11','optPBE']；"
+                        "先 list_algorithms 看全部可选", field="algos")
+    out_root = str(args.get("out_root") or "").strip()
+    if not out_root or ".." in Path(out_root).parts:
+        raise ToolError("invalid-path",
+                        "out_root 不合法：不能为空，也不能包含 ..", field="out_root")
+    from .config import load as config_load
+    from .algorithms import run_algorithm_set
+    cfg = config_load()
+    it_raw = args.get("iterations") or {}
+    iterations = ({str(k): int(v) for k, v in it_raw.items()}
+                  if isinstance(it_raw, dict) else {})
+    ops = args.get("ops") if isinstance(args.get("ops"), list) else None
+    try:
+        results = run_algorithm_set(
+            source, out_root, algos=[str(a) for a in algos],
+            prefix=str(args.get("prefix") or "case"), ops=ops,
+            kpoints=None, cfg=cfg, iterations_map=iterations,
+            package_dir=str(args.get("package_dir") or "").strip() or None,
+            lib_root=str(args.get("lib") or "").strip() or None)
+    except (InputError, StructureError, PrepError) as exc:
+        raise ToolError("algorithms-failed", str(exc)) from exc
+    n_ok = sum(1 for r in results if r.get("ok"))
+    return {"ok": True, "tool": "run_algorithms",
+            "out_root": out_root,
+            "n_cases": len(results), "n_ok": n_ok,
+            "summary": f"产出 {n_ok}/{len(results)} 个算例目录（"
+                       f"{'全部成功' if n_ok == len(results) else '部分失败，看 issues'}）",
+            "results": [
+                {k: r[k] for k in ("dir", "algo", "label", "files",
+                                   "iterations", "note", "issues", "ok")}
+                for r in results]}
+
+
+_register(
+    "list_algorithms",
+    "列出内置算法套件（只读）：IVDW 全部合法值 + optPBE/optB86b/optB88/"
+    "vdW-DF/vdW-DF2/rev-vdW-DF2/SCAN_rVV10/PBE。每个算法给出 INCAR 键组、"
+    "需注释的键（IVDW）、所需计算包（vdw_kernel.bindat）与建议迭代轮数。",
+    _schema({}, []),
+    list_algorithms,
+    mutating=False,
+)
+
+_register(
+    "run_algorithms",
+    "按算法套件批量产出算例目录（会写盘！）：每个算法一个目录，含 "
+    "POSCAR/INCAR/KPOINTS/POTCAR/sub.sh 与所需计算包；目录名 <前缀>-序号-算法。"
+    "必须 confirm=true；绝不覆盖已有目录；缺 POTCAR 或缺计算包只影响该算例"
+    "（issues 标 ERROR），不中断其他算例。",
+    _schema({
+        "source": {"type": "string", "minLength": 1,
+                   "description": "源目录（含 POSCAR；有 INCAR 就当基线，有 sub.sh 就当提交模板）"},
+        "out_root": {"type": "string", "minLength": 1,
+                     "description": "输出根目录（算例目录建在它下面）"},
+        "algos": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                  "maxItems": 40,
+                  "description": "算法名列表，如 ['ivdw-11','ivdw-12','optPBE']"},
+        "confirm": {"type": "boolean",
+                    "description": "必须为 true：人已确认算法清单与输出目录"},
+        "prefix": {"type": "string", "maxLength": 12,
+                   "description": "可选：目录名前缀（默认 case；BN 风格如 BN）"},
+        "ops": {"type": "array", "items": {"type": "object"}, "maxItems": 24,
+                "description": "可选：先施加的结构算子（扩胞/旋转等，recipe op 格式）"},
+        "package_dir": {"type": "string",
+                        "description": "可选：计算包目录（vdw_kernel.bindat 所在；默认源目录或配置)"},
+        "lib": {"type": "string", "description": "可选：赝势库目录（默认配置）"},
+        "iterations": {"type": "object",
+                       "description": "可选：算法→迭代轮数，如 {'optPBE': 2}（默认内置建议值）"},
+    }, ["source", "out_root", "algos", "confirm"]),
+    run_algorithms,
+    mutating=True,
+)
+
+
 def tool_specs_openai() -> list[dict]:
     """OpenAI /chat/completions 的 tools 数组（函数调用格式）。
 

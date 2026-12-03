@@ -99,6 +99,17 @@ class PotcarConfig:
 
 
 @dataclass
+class AlgorithmsConfig:
+    """算法套件（v5.0.0）：批量产算例时的计算包与提交脚本来源。
+
+    package_dir 放 vdw_kernel.bindat 这类"计算包"文件（用户把 VASP 的
+    外挂文件集中放一个文件夹，像放 POSCAR 库一样）；空 = 到源目录里找。
+    """
+
+    package_dir: str = ""
+
+
+@dataclass
 class LlmConfig:
     """本地模型（或任何 OpenAI 兼容端点）的连接参数。
 
@@ -197,6 +208,7 @@ class Config:
     batch: BatchConfig = field(default_factory=BatchConfig)
     db: DbConfig = field(default_factory=DbConfig)
     potcar: PotcarConfig = field(default_factory=PotcarConfig)
+    algorithms: AlgorithmsConfig = field(default_factory=AlgorithmsConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     # v4.7.0：用户自定义的对话端点配置（设置页保存的），键=名字（如 "my-deepseek"），
@@ -277,6 +289,9 @@ def _apply_data(cfg: Config, data: dict) -> None:
 
     pc = data.get("potcar", {})
     cfg.potcar.pp_dir = str(pc.get("pp_dir", cfg.potcar.pp_dir))
+
+    alg = data.get("algorithms", {})
+    cfg.algorithms.package_dir = str(alg.get("package_dir", cfg.algorithms.package_dir))
 
     ll = data.get("llm", {})
     cfg.llm.enabled = bool(ll.get("enabled", cfg.llm.enabled))
@@ -636,6 +651,7 @@ def as_dict(cfg: Config) -> dict:
                "mp_api_key_env": cfg.db.mp_api_key_env,
                "mp_api_key_set": bool(cfg.db.mp_api_key)},
         "potcar": {"pp_dir": cfg.potcar.pp_dir},
+        "algorithms": {"package_dir": cfg.algorithms.package_dir},
         "agent": {"context_chars": cfg.agent.context_chars,
                   "keep_recent": cfg.agent.keep_recent},
         # 记忆层同样永不输出 api_key；远程端点是否已确认也如实上报

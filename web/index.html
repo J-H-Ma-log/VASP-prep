@@ -134,6 +134,7 @@
   <button data-page="agent">智能体</button>
   <button data-page="history">历史算例</button>
   <button data-page="pp">赝势匹配</button>
+  <button data-page="alg">算法套件</button>
   <button data-page="settings">设置</button>
 </nav>
 <div class="openbar">
@@ -672,6 +673,68 @@
   </section>
 </div><!-- /page-pp -->
 
+<div id="page-alg" hidden>
+  <section class="card">
+    <h2>算法套件（按算法批量产出算例目录）</h2>
+
+    <div class="row" style="align-items:flex-end">
+      <div style="flex:2 1 260px">
+        <label>源目录（或 POSCAR 文件路径）</label>
+        <div style="display:flex;gap:6px">
+          <input id="algSource" type="text" placeholder="含 POSCAR/INCAR/KPOINTS/sub.sh 的文件夹">
+          <button id="btnPickAlgSource" type="button">选择…</button>
+        </div>
+      </div>
+      <div style="flex:2 1 240px">
+        <label>输出根目录</label>
+        <div style="display:flex;gap:6px">
+          <input id="algOutRoot" type="text" placeholder="每个算法一个子目录（前缀-序号-算法名）">
+          <button id="btnPickAlgOut" type="button">选择…</button>
+        </div>
+      </div>
+      <div>
+        <label>&nbsp;</label>
+        <button id="btnAlgRun" type="button">批量产出</button>
+      </div>
+    </div>
+
+    <div class="row" style="align-items:flex-end">
+      <div style="flex:1 1 160px">
+        <label>目录名前缀</label>
+        <input id="algPrefix" type="text" value="BN" placeholder="BN">
+      </div>
+      <div style="flex:1 1 160px">
+        <label>K 点网格（留空 = 20 20 1）</label>
+        <input id="algKpoints" type="text" placeholder="20 20 1">
+      </div>
+      <div style="flex:2 1 240px">
+        <label>计算包目录（vdw_kernel.bindat 所在处）</label>
+        <div style="display:flex;gap:6px">
+          <input id="algPkg" type="text" placeholder="留空 = 用源目录或配置（设置页可改）">
+          <button id="btnPickAlgPkg" type="button">选择…</button>
+        </div>
+      </div>
+    </div>
+
+    <label>算法（勾选要产出的；具名 vdW 系自动注释 IVDW 并带 kernel）</label>
+    <div id="algChecks" class="meta">加载算法清单…</div>
+
+    <div class="hint">每个算例目录 = POSCAR + INCAR + KPOINTS + POTCAR(+POTCAR.spec) + sub.sh
+    （源目录里放好提交脚本模板就会原样拷贝），具名 vdW 系再加 vdw_kernel.bindat。
+    IVDW 系直接写 IVDW=N；optPBE/vdW-DF 等把 IVDW 注释掉换 GGA/LUSE_VDW 键组（互斥）。
+    迭代次数 &gt; 1 的算法会多写一份 ITERATION.md（第一轮收敛后 cp CONTCAR POSCAR 再算）。
+    目录已存在会被拒绝——绝不覆盖。</div>
+
+    <div id="algStatusLine" class="meta"></div>
+  </section>
+
+  <section class="card">
+    <h2>产出结果</h2>
+    <div id="algResult"><div class="meta">选好算法点「批量产出」。</div></div>
+  </section>
+</div><!-- /page-alg -->
+
+
 <div id="page-settings" hidden>
   <section class="card">
     <h2>设置 · 对话模型（调用工具的那个）</h2>
@@ -1010,9 +1073,11 @@ document.querySelectorAll("#pageTabs button").forEach((btn) => {
     $("page-agent").hidden = page !== "agent";
     $("page-history").hidden = page !== "history";
     $("page-pp").hidden = page !== "pp";
+    $("page-alg").hidden = page !== "alg";
     $("page-settings").hidden = page !== "settings";
     if (page === "history") histRefresh();
     if (page === "pp") ppRefreshStatus();
+    if (page === "alg") algRefreshList();
     if (page === "settings") settingsLoad();
   };
 });
@@ -1111,6 +1176,102 @@ $("btnPPWrite").onclick = async () => {
       `已写入 ${d.potcar}（${(d.bytes / 1024).toFixed(0)} KB，${d.titles.join(" + ")}）· 清单 ${d.spec}`;
   } catch (e) {
     $("ppStatusLine").textContent = "写入失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+// ---- 算法套件页（v5.0.0）：按算法批量产出算例目录 ----
+// 与单文件页不同：这里不走自然语言，算法/迭代次数都是勾选+数字，
+// 避免小模型把"IVDW=11"和"加 optPBE 包"混成一件事。
+let algList = [];
+
+async function algRefreshList() {
+  try {
+    const d = await api("/api/alg/list");
+    algList = d.algorithms || [];
+    const box = $("algChecks");
+    if (!algList.length) {
+      box.textContent = "服务端没有可用算法清单。";
+      return;
+    }
+    box.innerHTML = "";
+    // 分两组：IVDW 系（key 以 ivdw- 开头）排前面按值排序，具名系按名字排
+    const ivdw = algList.filter((a) => a.key.startsWith("ivdw-"));
+    const named = algList.filter((a) => !a.key.startsWith("ivdw-"));
+    const mk = (a) => {
+      const wrap = document.createElement("label");
+      wrap.style.cssText = "display:inline-flex;align-items:center;gap:6px;margin:2px 10px 2px 0";
+      const cb = document.createElement("input");
+      cb.type = "checkbox"; cb.className = "algChk"; cb.dataset.key = a.key;
+      cb.dataset.iter = a.suggest_iterations || 1;
+      wrap.appendChild(cb);
+      const span = document.createElement("span");
+      span.textContent = (a.label || a.key) + (a.kernel ? "（含 kernel）" : "");
+      span.title = (a.note || "") + (a.suggest_iterations > 1
+        ? `；内置建议迭代 ${a.suggest_iterations} 次` : "");
+      wrap.appendChild(span);
+      return wrap;
+    };
+    ivdw.sort((x, y) => x.key.localeCompare(y.key, undefined, { numeric: true }))
+        .forEach((a) => box.appendChild(mk(a)));
+    box.appendChild(document.createElement("br"));
+    named.sort((x, y) => x.key.localeCompare(y.key))
+         .forEach((a) => box.appendChild(mk(a)));
+  } catch (e) {
+    $("algChecks").textContent = "算法清单加载失败：" + e.message;
+  }
+}
+
+function algSelection() {
+  // 返回 {algos, iterations}：勾选框里 iter>1 的默认带上内置建议，
+  // 想覆盖就改输入框（v6 智能体会直接传 iterations_map）。
+  const algos = [];
+  const iterations = {};
+  document.querySelectorAll("#algChecks .algChk").forEach((cb) => {
+    if (!cb.checked) return;
+    algos.push(cb.dataset.key);
+    if (parseInt(cb.dataset.iter, 10) > 1) iterations[cb.dataset.key] = parseInt(cb.dataset.iter, 10);
+  });
+  return { algos, iterations };
+}
+
+$("btnPickAlgSource").onclick = () => pickDir("source", "algSource", "btnPickAlgSource", "algStatusLine");
+$("btnPickAlgOut").onclick = () => pickDir("output", "algOutRoot", "btnPickAlgOut", "algStatusLine");
+$("btnPickAlgPkg").onclick = () => pickDir("source", "algPkg", "btnPickAlgPkg", "algStatusLine");
+
+$("btnAlgRun").onclick = async () => {
+  const btn = $("btnAlgRun");
+  const { algos, iterations } = algSelection();
+  if (!algos.length) { $("algStatusLine").textContent = "请先勾选至少一个算法。"; return; }
+  btn.disabled = true;
+  $("algStatusLine").textContent = `正在产出 ${algos.length} 个算例…`;
+  try {
+    const body = {
+      source: $("algSource").value.trim(),
+      out_root: $("algOutRoot").value.trim(),
+      algos,
+      prefix: $("algPrefix").value.trim() || "BN",
+      confirm: true,
+    };
+    const kp = $("algKpoints").value.trim();
+    if (kp) body.kpoints = kp;
+    const pkg = $("algPkg").value.trim();
+    if (pkg) body.package_dir = pkg;
+    if (Object.keys(iterations).length) body.iterations = iterations;
+    const d = await api("/api/alg/run", { method: "POST", body: JSON.stringify(body) });
+    $("algStatusLine").textContent = d.summary || ("完成：" + d.n_ok + "/" + d.n_cases);
+    const rows = (d.results || []).map((r) => {
+      const iss = (r.issues || []).map((i) => i.message).join("；");
+      return `<tr><td><code>${r.dir}</code></td><td>${r.label || r.algo}</td>` +
+        `<td>${r.ok ? "✅" : "❌"}</td><td>${(r.files || []).join(", ")}</td>` +
+        `<td>${iss || ""}</td></tr>`;
+    }).join("");
+    $("algResult").innerHTML =
+      `<div class="meta">输出根目录：<code>${d.out_root}</code>（${d.n_ok}/${d.n_cases} 成功）</div>` +
+      `<div style="overflow-x:auto"><table><thead><tr><th>目录</th><th>算法</th><th>状态</th><th>文件</th><th>问题</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  } catch (e) {
+    $("algStatusLine").textContent = "运行失败：" + e.message;
   } finally {
     btn.disabled = false;
   }

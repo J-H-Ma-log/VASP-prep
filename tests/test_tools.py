@@ -54,6 +54,7 @@ Direct
 
 # v4.5.0：8 配方流 + 8 智能体流 + 1 记忆检索 = 17 个工具
 # v4.9.0：+ 赝势匹配 2 个 = 19 个
+# v5.0.0：+ 算法套件 2 个 = 21 个
 EXPECTED_TOOLS = [
     # 配方流（v1~v4.1 原有）
     "workspace_status",
@@ -78,6 +79,9 @@ EXPECTED_TOOLS = [
     # 赝势匹配（v4.9.0）
     "match_potcar",
     "write_potcar",
+    # 算法套件（v5.0.0）
+    "list_algorithms",
+    "run_algorithms",
 ]
 
 
@@ -127,7 +131,7 @@ class Base(unittest.TestCase):
 class SchemaTests(Base):
     def test_openai_specs_shape(self) -> None:
         specs = tool_specs_openai()
-        self.assertEqual(len(specs), 19)
+        self.assertEqual(len(specs), 21)
         names = []
         for spec in specs:
             self.assertEqual(spec["type"], "function")
@@ -156,18 +160,20 @@ class SchemaTests(Base):
             self.assertIn("properties", schema)
 
     def test_mutating_flags(self) -> None:
-        # 写用户磁盘的有 write_inputs / commit_job / write_potcar（confirm 闸）；
-        # 4 个暂存写也标 mutating（改动可见）但走 staging 标记，
-        # 网页会话里循环放行。
+        # 写用户磁盘的有 write_inputs / commit_job / write_potcar /
+        # run_algorithms（confirm 闸）；4 个暂存写也标 mutating（改动可见）
+        # 但走 staging 标记，网页会话里循环放行。
         self.assertTrue(TOOLS["write_inputs"]["mutating"])
         self.assertTrue(TOOLS["commit_job"]["mutating"])
         self.assertTrue(TOOLS["write_potcar"]["mutating"])
+        self.assertTrue(TOOLS["run_algorithms"]["mutating"])
         self.assertFalse(TOOLS["submit_hint"]["mutating"])
         self.assertFalse(TOOLS["search_history"]["mutating"])
         self.assertFalse(TOOLS["match_potcar"]["mutating"])
+        self.assertFalse(TOOLS["list_algorithms"]["mutating"])
         mutating = sorted(name for name, tool in TOOLS.items() if tool["mutating"])
         self.assertEqual(mutating, sorted(["write_inputs", "commit_job",
-                                           "write_potcar",
+                                           "write_potcar", "run_algorithms",
                                            "apply_ops", "edit_incar",
                                            "edit_kpoints", "replace_file_text"]))
         staging = sorted(name for name, tool in TOOLS.items() if tool.get("staging"))
@@ -463,7 +469,7 @@ class McpTests(Base):
         responses = {item["id"]: item for item in (json.loads(line) for line in lines)}
         self.assertEqual(responses[1]["result"]["protocolVersion"], "2024-11-05")
         self.assertIn("tools", responses[1]["result"]["capabilities"])
-        self.assertEqual(len(responses[2]["result"]["tools"]), 19)
+        self.assertEqual(len(responses[2]["result"]["tools"]), 21)
         call = responses[3]["result"]
         self.assertFalse(call["isError"])
         payload = json.loads(call["content"][0]["text"])

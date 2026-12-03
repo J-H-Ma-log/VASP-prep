@@ -561,7 +561,7 @@ key 只用于请求头，不会写进 `SOURCE.json`。
   author  = {Ma, Junhao},
   title   = {vasp-prep: 自然语言驱动的 VASP 前处理工具},
   year    = {2026},
-  version = {5.0.0},
+  version = {6.0.0},
   url     = {https://github.com/J-H-Ma-log/vasp-prep},
   note    = {MIT License}
 }
@@ -873,3 +873,28 @@ top_k = 3
   --kpoints --iterations 算法=N]`、智能体工具 list_algorithms / run_algorithms。
 - **安全**：目录已存在一律拒绝（绝不覆盖）；整个批量产出 confirm 闸；
   写盘成功记入历史算例页「我提交的任务」。
+
+## 25. 相似材料检索（v6.0.0，MP 一键铺算例）
+
+v6 全流程的第一段：给一个 POSCAR，让工具在 Materials Project 里把
+"相似材料"找齐并批量下载——后续对每个目录跑算法套件，就是你手排
+BN-input 的完整自动化。详见 [docs/智能体.md](docs/智能体.md) §3。
+
+- **"相似"的维度**（MP `/materials/summary/` 原生参数，2026-12 实测）：
+  - `mode=subset`：含任一源元素的全部体系（最宽，K2MoS4/MoS2Cl3…）；
+  - `mode=same`：同元素组合（chemsys=Mo-S 精确体系）；
+  - `mode=2/3`：限定元素数（elements+nelements）；
+  - 可叠加：带隙区间 `gap_min/gap_max`、只要稳定相 `stable`（默认开）、
+    原胞原子数上限 `nsites_max`（找低维/单胞材料）。
+- **两个入口**：CLI `python -m vasp_core.similar <POSCAR> [--mode --gap-min
+  --gap-max --limit --download]`；智能体工具 `find_similar_materials`
+  （只读候选清单）+ `download_similar_materials`（confirm 后批量落
+  `materials/<subdir>/mp_<id>/`，单条失败不中断整批）。
+- **v6 全流程编排**（智能体一句话）：
+  1. `find_similar_materials`（如"含 Mo 或 S 的稳定半导体，gap 0.5~2 eV"）；
+  2. `download_similar_materials`；
+  3. 对每个目录 `run_algorithms`（ops 放 supercell 3x3x1 + rotate_layer
+     上层 60°；algos 放 IVDW 系 + optPBE）；
+  4. 每个输出根目录自动生成 **ITERATIONS.md 迭代总表**（哪个算法迭代
+     几轮、哪轮要 `cp CONTCAR POSCAR` 再算），单算例另有 ITERATION.md；
+  5. 把算例目录树拷上超算提交即可。

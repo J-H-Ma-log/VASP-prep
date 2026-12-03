@@ -1,8 +1,50 @@
-# 版本历史（v1 → v5.0.0）
+# 版本历史（v1 → v6.0.0）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v6.0.0 — 相似材料检索：MP 一键铺算例（2026-12-03）
+
+**背景**：v6 路线图收口（智能体大版本的核心能力）。用户最终目标：
+"上传 MoS2 → MP 下所有相似性质材料（不只 MoS2）→ 全部扩 3×3×1 →
+上层旋转 60° → 按 IVDW=2,3,11,12,20 + optPBE + kernel 前处理 → 说明
+哪个迭代哪个不迭代 → 目录像 BN-input，直接上超算"。v4.9.0（赝势匹配）
+与 v5.0.0（算法套件）已就位，本版补齐第一段：相似材料的检索与批量下载。
+
+**新增**
+
+- `vasp_core/similar.py`（新，~230 行）：
+  - `build_params`：mode=subset（elements=，含任一源元素）/ same
+    （chemsys= 精确体系）/ 数字（elements+nelements 限定元素数）；
+    可叠 band_gap_min/max、is_stable、nsites_max——全部是 MP
+    `/materials/summary/` 原生参数（2026-12 实测语法；"(0.5,2)" 区间
+    写法 400，dimensionality 字段不下发）。
+  - `find_similar`：读源 POSCAR 元素 → 分页拉满 limit（封顶 200）→
+    Candidate 清单（extra 带 chemsys/带隙/稳定标记/检索模式）；
+    `_sort_fields` 不认时自动去参重试。
+  - `download_similar`：批量落 `materials/<subdir>/mp_<id>/`（复用
+    db.download，POSCAR 16 位小数 + SOURCE.json）；单条失败只记录
+    不中断整批；已存在跳过。
+  - CLI `python -m vasp_core.similar <POSCAR> [--mode --gap-min/max
+    --no-stable --nsites-max --limit --download --subdir --json]`。
+- 智能体工具 `find_similar_materials`（只读）与
+  `download_similar_materials`（mutating，confirm 闸）→ 工具表 21 → 23；
+  vasp_mcp selftest 同步。
+- `algorithms.py`：`_write_iterations_summary`——每批产出在输出根写
+  **ITERATIONS.md 迭代总表**（每算例迭代轮数、要不要 CONTCAR→POSCAR、
+  状态），满足"说明哪个迭代哪个不迭代"。
+- 文档：README §25、docs/智能体.md §3 工具表扩到 23。
+
+**验证**
+
+- `tests/test_similar.py` 17 项（FakeMP 打桩 db._http_json：参数语义/
+  分页/过滤/limit/无 key 不发请求/批下载+重跑跳过/单条失败不中断/
+  find→download 端到端/tools 23）。
+- 真网冒烟（双层 MoS2）：same→1 条（MoS2 本身）；subset→37 条跨体系；
+  subset+gap 0.5-2→9 条半导体；mode=2→1 条。
+- test_tools/test_agent_tools/test_algorithms 计数同步（23）；
+  全量 534+ 项仅剩 test_db 3 项基线失败（本机已配 MP key），零新增。
 
 ## v5.0.0 — 算法套件：按算法批量产出算例目录（2026-12-03）
 

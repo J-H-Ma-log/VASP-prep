@@ -331,7 +331,33 @@ def run_algorithm_set(source: str | Path, out_root: str | Path, *,
                         "incar_changes": changes, "iterations": iterations,
                         "note": algo.note, "issues": issues,
                         "ok": not any(x["level"] == "ERROR" for x in issues)})
+    _write_iterations_summary(out_root, results, dry_run=dry_run)
     return results
+
+
+def _write_iterations_summary(out_root: Path, results: list[dict],
+                              *, dry_run: bool = False) -> None:
+    """整批汇总 ITERATIONS.md：哪个算法迭代几轮、哪轮要 CONTCAR→POSCAR。
+
+    用户要求 v6"说明哪个迭代哪个不迭代"——单算例有 ITERATION.md 还不够，
+    上超算前要在根目录一眼看全。dry-run 不写。
+    """
+    if dry_run or not results:
+        return
+    out_root = Path(out_root)
+    lines = ["# 迭代总表（本批算例）", "",
+             "| 算例 | 算法 | 迭代轮数 | 要不要 CONTCAR 再算 | 状态 |",
+             "| --- | --- | --- | --- | --- |"]
+    for r in results:
+        it = int(r.get("iterations") or 1)
+        need = f"要（共 {it} 轮，`cp CONTCAR POSCAR` 后重提）" if it > 1 else "不用（1 轮收敛即完成）"
+        mark = "✅" if r.get("ok") else "❌（看目录内 issues）"
+        lines.append(f"| {Path(r['dir']).name} | {r.get('label')} | {it} | {need} | {mark} |")
+    lines += ["",
+              "来源：内置建议（ALGORITHMS.suggest_iterations）或提交时显式指定的"
+              " iterations_map；单算例目录里的 ITERATION.md 有完整操作步骤。"]
+    (out_root / "ITERATIONS.md").write_text("\n".join(lines) + "\n",
+                                            encoding="utf-8")
 
 
 def _iteration_md(algo: Algorithm, iterations: int) -> str:

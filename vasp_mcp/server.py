@@ -220,7 +220,7 @@ def selftest() -> int:
 
         listed = handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tools = listed["result"]["tools"]
-        assert len(tools) == 21, f"工具数量应为 21，实际 {len(tools)}"
+        assert len(tools) == 23, f"工具数量应为 23，实际 {len(tools)}"
         assert all({"name", "description", "inputSchema"} <= set(t) for t in tools)
         checks.append(f"tools/list: {len(tools)} 个工具，schema 字段齐全")
 

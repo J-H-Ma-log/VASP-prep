@@ -55,6 +55,7 @@ Direct
 # v4.5.0：8 配方流 + 8 智能体流 + 1 记忆检索 = 17 个工具
 # v4.9.0：+ 赝势匹配 2 个 = 19 个
 # v5.0.0：+ 算法套件 2 个 = 21 个
+# v6.0.0：+ 相似材料 2 个 = 23 个
 EXPECTED_TOOLS = [
     # 配方流（v1~v4.1 原有）
     "workspace_status",
@@ -82,6 +83,9 @@ EXPECTED_TOOLS = [
     # 算法套件（v5.0.0）
     "list_algorithms",
     "run_algorithms",
+    # 相似材料（v6.0.0）
+    "find_similar_materials",
+    "download_similar_materials",
 ]
 
 
@@ -131,7 +135,7 @@ class Base(unittest.TestCase):
 class SchemaTests(Base):
     def test_openai_specs_shape(self) -> None:
         specs = tool_specs_openai()
-        self.assertEqual(len(specs), 21)
+        self.assertEqual(len(specs), 23)
         names = []
         for spec in specs:
             self.assertEqual(spec["type"], "function")
@@ -170,10 +174,12 @@ class SchemaTests(Base):
         self.assertFalse(TOOLS["submit_hint"]["mutating"])
         self.assertFalse(TOOLS["search_history"]["mutating"])
         self.assertFalse(TOOLS["match_potcar"]["mutating"])
+        self.assertFalse(TOOLS["find_similar_materials"]["mutating"])
         self.assertFalse(TOOLS["list_algorithms"]["mutating"])
         mutating = sorted(name for name, tool in TOOLS.items() if tool["mutating"])
         self.assertEqual(mutating, sorted(["write_inputs", "commit_job",
                                            "write_potcar", "run_algorithms",
+                                           "download_similar_materials",
                                            "apply_ops", "edit_incar",
                                            "edit_kpoints", "replace_file_text"]))
         staging = sorted(name for name, tool in TOOLS.items() if tool.get("staging"))
@@ -469,7 +475,7 @@ class McpTests(Base):
         responses = {item["id"]: item for item in (json.loads(line) for line in lines)}
         self.assertEqual(responses[1]["result"]["protocolVersion"], "2024-11-05")
         self.assertIn("tools", responses[1]["result"]["capabilities"])
-        self.assertEqual(len(responses[2]["result"]["tools"]), 21)
+        self.assertEqual(len(responses[2]["result"]["tools"]), 23)
         call = responses[3]["result"]
         self.assertFalse(call["isError"])
         payload = json.loads(call["content"][0]["text"])

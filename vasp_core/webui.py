@@ -13,6 +13,8 @@
     GET  /api/status       返回配置摘要 + 模型是否在线
     GET  /api/browse       弹系统原生"选择文件夹"对话框（kind=source|output）
     GET  /api/layers       层识别（只读）：?source=&axis=&method=&tol= → 层表
+    GET  /api/pp/status    赝势库状态（匹配页头部，只读）
+    GET  /api/pp/match     POSCAR ↔ 赝势库匹配（只读）：?source=&lib=&map=Mo=Mo_sv
     GET  /api/llm/models   列出模型端点上的可用模型（模型下拉框用，只读）
     GET  /api/llm/endpoints 设置页端点列表：预设 + 自定义 profile（不含 key）
     GET  /api/memory/config 设置页记忆层配置 + 库统计（只读）
@@ -36,6 +38,7 @@
     POST /api/memory/config {backend?, model?, base_url?, api_key?, confirm_remote?}
                            → 应用记忆层配置（重建记忆库单例）
     POST /api/memory/test  {backend?, model?, ...} → 记忆层"测试连接"（dims/延迟）
+    POST /api/pp/write     {source, out_dir, lib?, mapping?, confirm} → 拼写 POTCAR
     POST /api/write        {job_id, confirm:true} → 真正写入输出目录
     错误统一返回 {"ok": false, "error": "..."}，网页上直接显示。
 
@@ -292,7 +295,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/4.8.1"
+    server_version = "vasp-prep/4.9.0"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -454,6 +457,28 @@ class Handler(BaseHTTPRequestHandler):
                         tol=(float(tol_raw) if tol_raw else None))
                 table["ok"] = True
                 return self._json(200, table)
+            if path == "/api/pp/status":
+                # 赝势匹配页头部：配置的库路径 + 是否扫得到（v4.9.0，只读）。
+                with _PREP_LOCK:
+                    st = service.potcar_status(CFG)
+                return self._json(200, {"ok": True, **st})
+            if path == "/api/pp/match":
+                # 赝势匹配（只读）：?source=&lib=&map=Mo=Mo_sv&map=S=S —— 匹配表。
+                qs = parse_qs(urlparse(self.path).query)
+                source = (qs.get("source") or [""])[0].strip()
+                if not source:
+                    raise PrepError("请先填源目录或 POSCAR 路径")
+                lib = (qs.get("lib") or [""])[0].strip() or None
+                mapping = {}
+                for kv in qs.get("map", []):
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        mapping[k.strip()] = v.strip()
+                with _PREP_LOCK:
+                    m = service.match_potcar_service(source, lib, mapping=mapping or None,
+                                                     cfg=CFG)
+                # 不覆盖 m["ok"]：缺元素时匹配表自带 ok=False，网页据此锁掉写入按钮
+                return self._json(200, m)
             if path == "/api/memory/stats":
                 # 历史算例页头部：库统计 + 端点状态；绝不返回 key。
                 # stats 嵌套返回，网页 renderHistStats 直接读 stats.enabled。
@@ -850,6 +875,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True,
                                         "memory": _memory_public(),
                                         "stats": _memory_store().stats()})
+            if path == "/api/pp/write":
+                # 赝势匹配 → 拼写 POTCAR（写盘动作）：与 /api/write 同一安全模式，
+                # 必须 confirm=true；绝不覆盖已有 POTCAR（overwrite 显式给才覆盖）。
+                source = str(data.get("source") or "").strip()
+                out_dir = str(data.get("out_dir") or "").strip()
+                if not source or not out_dir:
+                    raise PrepError("请填源目录（或 POSCAR 路径）和输出目录")
+                if not data.get("confirm"):
+                    raise PrepError("写入 POTCAR 需要 confirm=true（网页上就是那次点击）")
+                lib = str(data.get("lib") or "").strip() or None
+                mapping = {str(k): str(v) for k, v in
+                           (data.get("mapping") or {}).items()} or None
+                with _PREP_LOCK:
+                    w = service.write_potcar_service(
+                        source, lib, out_dir, mapping=mapping,
+                        overwrite=bool(data.get("overwrite")), cfg=CFG)
+                return self._json(200, {"ok": True, **w})
             if path == "/api/write":
                 jid = str(data.get("job_id") or "")
                 if not data.get("confirm"):

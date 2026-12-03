@@ -531,6 +531,55 @@ def detect_source_layers(source: str | Path, axis=2, method: str = "auto", tol=N
     return out
 
 
+# ---------------------------------------------------------------------------
+# v4.9.0 —— 赝势匹配（POSCAR ↔ 本地赝势库）
+# ---------------------------------------------------------------------------
+
+def potcar_status(cfg: Config | None = None) -> dict:
+    """赝势库状态：给网页匹配页/设置页显示。库不存在不报错，如实上报。"""
+    cfg = cfg or config_mod.load()
+    from . import potcar as potcar_mod
+    lib_root = cfg.potcar.pp_dir
+    p = Path(lib_root).expanduser()
+    out: dict = {"lib_root": lib_root, "exists": p.exists(), "n_files": 0,
+                 "n_elements": 0, "elements": []}
+    if p.exists():
+        try:
+            lib = potcar_mod.scan_library_cached(p)
+            out["n_files"] = sum(len(v) for v in lib.values())
+            out["n_elements"] = len(lib)
+            out["elements"] = sorted(lib.keys())
+        except Exception as exc:  # noqa: BLE001 —— 状态页只展示，不炸
+            out["error"] = str(exc)
+    return out
+
+
+def match_potcar_service(source: str, lib_root: str | None = None, *,
+                         mapping: dict[str, str] | None = None,
+                         cfg: Config | None = None) -> dict:
+    """匹配 POSCAR ↔ 赝势库（只读）。lib_root 不给就用配置里的。"""
+    cfg = cfg or config_mod.load()
+    from . import potcar as potcar_mod
+    lib = lib_root or cfg.potcar.pp_dir
+    result = potcar_mod.match_poscar(source, lib, mapping=mapping)
+    result["lib_root"] = str(Path(lib))
+    return result
+
+
+def write_potcar_service(source: str, lib_root: str | None, out_dir: str, *,
+                         mapping: dict[str, str] | None = None,
+                         overwrite: bool = False,
+                         cfg: Config | None = None) -> dict:
+    """匹配并把 POTCAR/POTCAR.spec 落盘。写盘动作，调用方自己把关 confirm。"""
+    cfg = cfg or config_mod.load()
+    from . import potcar as potcar_mod
+    lib = lib_root or cfg.potcar.pp_dir
+    result = potcar_mod.write_potcar_for(source, lib, out_dir,
+                                         mapping=mapping, overwrite=overwrite)
+    result["lib_root"] = str(Path(lib))
+    return result
+
+
 def _cleanup_old_jobs(max_jobs: int = 10) -> None:
     """只保留最近 max_jobs 个预览，避免舞台目录越堆越大（单线程内调用）。"""
     if len(_JOBS) <= max_jobs:

@@ -181,7 +181,12 @@ class TestRunSet(AlgoFixture):
         self.assertEqual([r["ok"] for r in results], [True, True, True])
         names = sorted(p.name for p in (self.tmp / "runs").iterdir())
         self.assertEqual(names, ["BN-001-ivdw-11", "BN-002-optpbe",
-                                 "BN-003-scan-rvv10"])
+                                 "BN-003-scan-rvv10", "ITERATIONS.md"])
+        # v6.0.0：整批迭代总表落在输出根
+        itable = (self.tmp / "runs" / "ITERATIONS.md").read_text(encoding="utf-8")
+        self.assertIn("BN-003-scan-rvv10", itable)
+        self.assertIn("要（共 2 轮", itable)
+        self.assertIn("不用（1 轮", itable)
         r1 = results[1]
         d1 = Path(r1["dir"])
         self.assertTrue((d1 / "vdw_kernel.bindat").exists())
@@ -265,7 +270,8 @@ class TestRunSet(AlgoFixture):
 class TestToolsAndService(AlgoFixture):
 
     def test_21_tools_registered(self):
-        self.assertEqual(len(TOOLS), 21)
+        # v6.0.0 加了 find/download_similar_materials 两个 → 23
+        self.assertEqual(len(TOOLS), 23)
         self.assertIn("list_algorithms", TOOLS)
         self.assertIn("run_algorithms", TOOLS)
         self.assertFalse(TOOLS["list_algorithms"]["mutating"])
@@ -413,7 +419,8 @@ class TestWebAlg(unittest.TestCase):
         self.assertEqual(d["n_cases"], 2)
         self.assertEqual(d["n_ok"], 2)
         names = sorted(p.name for p in out.iterdir())
-        self.assertEqual(names, ["BN-001-ivdw-11", "BN-002-optpbe"])
+        self.assertEqual(names, ["BN-001-ivdw-11", "BN-002-optpbe",
+                                 "ITERATIONS.md"])
         self.assertTrue((out / "BN-002-optpbe" / "vdw_kernel.bindat").exists())
 
     def test_alg_run_rerun_refused(self):

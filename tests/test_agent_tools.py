@@ -48,11 +48,12 @@ class ToolsBase(unittest.TestCase):
 
 class TestRegistry(ToolsBase):
 
-    def test_21_tools_registered(self):
+    def test_23_tools_registered(self):
         # v4.5.0：8 智能体流 + search_history = 9，加 8 配方流 = 17
         # v4.9.0：+ 赝势匹配 match_potcar / write_potcar = 19
         # v5.0.0：+ 算法套件 list_algorithms / run_algorithms = 21
-        self.assertEqual(len(TOOLS), 21)
+        # v6.0.0：+ 相似材料 find/download_similar_materials = 23
+        self.assertEqual(len(TOOLS), 23)
 
     def test_staging_tools_flagged(self):
         staging = {n for n, t in TOOLS.items() if t["staging"]}

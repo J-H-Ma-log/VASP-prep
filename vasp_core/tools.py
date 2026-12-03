@@ -1697,6 +1697,104 @@ _register(
 )
 
 
+def find_similar_materials(args: dict) -> dict:
+    """按源结构元素组合检索 MP 相似材料（只读，不落盘）。"""
+    source = str(args.get("source") or "").strip()
+    if not source:
+        raise ToolError("invalid-input", "source 不能为空：给含 POSCAR 的目录或文件路径",
+                        field="source")
+    from .similar import find_similar
+    from .config import load as config_load
+    cfg = config_load()
+    try:
+        res = find_similar(
+            source,
+            mode=str(args.get("mode") or "subset"),
+            max_elements=args.get("max_elements"),
+            gap_min=args.get("gap_min"), gap_max=args.get("gap_max"),
+            stable=bool(args.get("stable", True)),
+            nsites_max=args.get("nsites_max"),
+            limit=int(args.get("limit") or 50),
+            cfg=cfg)
+    except PrepError as exc:
+        raise ToolError("similar-failed", str(exc)) from exc
+    return {"ok": True, "tool": "find_similar_materials", **res}
+
+
+def download_similar_materials(args: dict) -> dict:
+    """把相似材料候选批量下载到 materials/<subdir>/（写盘！confirm=true）。"""
+    if not args.get("confirm"):
+        raise ToolError("write-not-confirmed",
+                        "download_similar_materials 会写用户磁盘：必须 confirm=true"
+                        "（先用 find_similar_materials 给出候选清单让人确认）")
+    cands = args.get("candidates")
+    if not isinstance(cands, list) or not cands:
+        raise ToolError("invalid-input",
+                        "candidates 必须是非空列表（来自 find_similar_materials 的结果）",
+                        field="candidates")
+    from .similar import download_similar
+    from .config import load as config_load
+    cfg = config_load()
+    subdir = str(args.get("subdir") or "similar").strip()
+    if not subdir or ".." in Path(subdir).parts:
+        raise ToolError("invalid-path", "subdir 不合法", field="subdir")
+    try:
+        res = download_similar(cands, subdir=subdir, cfg=cfg,
+                               force=bool(args.get("force")))
+    except PrepError as exc:
+        raise ToolError("download-failed", str(exc)) from exc
+    return {"ok": True, "tool": "download_similar_materials",
+            "hint": ("下载完成；接下来可对每个目录用 run_algorithms 批量产出算例"
+                     "（ops 里放 supercell/rotate_layer）"),
+            **res}
+
+
+_register(
+    "find_similar_materials",
+    "在 Materials Project 里找与源结构相似的材料（只读）：按元素组合"
+    "（subset=含任一源元素 / same=同元素组合 / 数字=限定元素数）+ 可选"
+    "带隙区间、热力学稳定、原子数上限过滤。返回候选清单（id/化学式/"
+    "nsites/带隙/体系），给 download_similar_materials 或人工挑选。",
+    _schema({
+        "source": {"type": "string",
+                   "description": "含 POSCAR 的目录或 POSCAR 文件路径"},
+        "mode": {"type": "string",
+                 "description": "subset / same / 2、3…（默认 subset）"},
+        "max_elements": {"type": "integer",
+                         "description": "可选：限定元素数上限（subset 模式）"},
+        "gap_min": {"type": "number", "description": "可选：带隙下限 eV"},
+        "gap_max": {"type": "number", "description": "可选：带隙上限 eV"},
+        "stable": {"type": "boolean",
+                   "description": "可选：只要热力学稳定相（默认 true）"},
+        "nsites_max": {"type": "integer",
+                       "description": "可选：原胞原子数上限（找低维/单胞材料）"},
+        "limit": {"type": "integer",
+                  "description": "可选：最多返回几条（默认 50，上限 200）"},
+    }, ["source"]),
+    find_similar_materials,
+    mutating=False,
+)
+
+_register(
+    "download_similar_materials",
+    "把相似材料候选批量下载到 materials/<subdir>/mp_<id>/（写盘！）："
+    "每条一个目录（POSCAR + SOURCE.json）；单条失败不中断整批。",
+    _schema({
+        "candidates": {"type": "array",
+                       "description": "find_similar_materials 返回的候选列表",
+                       "items": {"type": "object"}},
+        "subdir": {"type": "string",
+                   "description": "materials/ 下的子目录名（默认 similar）"},
+        "confirm": {"type": "boolean",
+                    "description": "必须 true：这是写盘动作"},
+        "force": {"type": "boolean",
+                  "description": "可选：已存在也重新下载（默认跳过）"},
+    }, ["candidates", "confirm"]),
+    download_similar_materials,
+    mutating=True,
+)
+
+
 def tool_specs_openai() -> list[dict]:
     """OpenAI /chat/completions 的 tools 数组（函数调用格式）。
 

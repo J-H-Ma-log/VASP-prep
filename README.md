@@ -561,7 +561,7 @@ key 只用于请求头，不会写进 `SOURCE.json`。
   author  = {Ma, Junhao},
   title   = {vasp-prep: 自然语言驱动的 VASP 前处理工具},
   year    = {2026},
-  version = {4.8.1},
+  version = {4.9.0},
   url     = {https://github.com/J-H-Ma-log/vasp-prep},
   note    = {MIT License}
 }
@@ -828,3 +828,24 @@ top_k = 3
 
 隐私边界不变：`[llm] privacy=strict` 时智能体工具结果仍只给摘要；
 选云端对话模型 = 你知情文本会出网（与手改 toml 等价，不再多弹确认）。
+
+
+## 23. 赝势匹配（v4.9.0，POSCAR ↔ 赝势库自动配对）
+
+顶部页签新增 **赝势匹配**：把 POSCAR（或含 POSCAR 的目录）与你的赝势库
+自动配对——选元素、选变体、算 ENCUT 上限、拼出能直接用的 POTCAR。
+详细说明见 [docs/赝势匹配.md](docs/赝势匹配.md)。
+
+- **库的位置**：显式 `--lib` → `[potcar].pp_dir` → 环境变量 `VASP_PP_DIR`
+  → `~/Optpaw_PBE.54`；组织形式不限（最多下探 5 层），识别靠 POTCAR
+  文件名 + `TITEL` 头部；解析结果带指纹缓存，库没变就秒级返回。
+- **变体选择**：默认优先级 `_pv → 纯名 → _sv → _d → _h → _3 → _2 → _s`，
+  自动选中在表格里标注；网页下拉 / `--map Mo=Mo_sv` / 工具 mapping 三种
+  方式固定；库里没有的 TITEL 直接报错，绝不拼半对半错的 POTCAR。
+- **缺元素软失败**：匹配表照常展示、issues 标 ERROR、网页锁掉写入按钮；
+  落盘时才硬拒绝。
+- **写入安全**：原子写 POTCAR + POTCAR.spec；已有 POTCAR 一律拒绝覆盖
+  （显式 overwrite 才行）；confirm 闸与 /api/write 同款。
+- **三个入口**：网页页签、`python -m vasp_core.potcar <POSCAR或目录>
+  [--lib] [--write] [--out] [--map 元素=TITEL]`、智能体工具
+  match_potcar / write_potcar。

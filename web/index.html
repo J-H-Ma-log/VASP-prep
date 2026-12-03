@@ -88,7 +88,7 @@
   tr.st-ok td { color: #cfe8cf; } tr.st-error td { color: #ffb3b3; }
   tr.st-skip td { color: var(--dim); }
   /* 窄窗口下宽表格横向滚动，不把页面撑破 */
-  #bTable, #layerTable, #rotateTable, #agentTable, #dbResults { overflow-x: auto; }
+  #bTable, #layerTable, #rotateTable, #agentTable, #dbResults, #ppTable { overflow-x: auto; }
 
 /* 历史算例条目：一条记录一块，头部小字、正文、底部操作按钮 */
 .histItem { border-top: 1px solid #e8e8e8; padding: 10px 0; }
@@ -133,6 +133,7 @@
   <button data-page="rotate">层间旋转</button>
   <button data-page="agent">智能体</button>
   <button data-page="history">历史算例</button>
+  <button data-page="pp">赝势匹配</button>
   <button data-page="settings">设置</button>
 </nav>
 <div class="openbar">
@@ -619,6 +620,58 @@
   </section>
 </div><!-- /page-history -->
 
+<div id="page-pp" hidden>
+  <section class="card">
+    <h2>赝势匹配（POSCAR ↔ 本地赝势库）</h2>
+
+    <div class="meta" id="ppStatus">加载赝势库状态…</div>
+
+    <div class="row" style="align-items:flex-end">
+      <div style="flex:2 1 260px">
+        <label>源目录（或 POSCAR 文件路径）</label>
+        <div style="display:flex;gap:6px">
+          <input id="ppSource" type="text" placeholder="含 POSCAR 的文件夹，或直接给 POSCAR 路径">
+          <button id="btnPickPPSource" type="button">选择…</button>
+        </div>
+      </div>
+      <div style="flex:2 1 240px">
+        <label>赝势库根目录（potpaw_PBE.54 这一层）</label>
+        <div style="display:flex;gap:6px">
+          <input id="ppLib" type="text" placeholder="留空 = 用配置里的库（设置页可改）">
+          <button id="btnPickPPLib" type="button">选择…</button>
+        </div>
+      </div>
+      <div>
+        <label>&nbsp;</label>
+        <button id="btnPPMatch" type="button">匹配</button>
+      </div>
+    </div>
+
+    <div class="hint">匹配规则：每个元素在库里找同名 POTCAR；有多个变体（Mo、Mo_sv、Mo_pv…）时按默认
+    优先级（_pv → 无后缀 → _sv → …）自动选一个，你可以在下方表格里改选，再点「写入 POTCAR」。
+    POTCAR 的段顺序严格按 POSCAR 元素行排列（VASP 头号沉默错误就是段序错）。
+    写盘只写新文件：目标目录已有 POTCAR 会被拒绝，防手滑覆盖。</div>
+
+    <div id="ppStatusLine" class="meta"></div>
+  </section>
+
+  <section class="card">
+    <h2>匹配结果</h2>
+    <div id="ppResult"><div class="meta">填好路径后点「匹配」。</div></div>
+
+    <div class="row" style="align-items:flex-end;margin-top:10px">
+      <div style="flex:2 1 240px">
+        <label>写入目录（POTCAR 落在这里）</label>
+        <input id="ppOutDir" type="text" placeholder="例如算例目录，或留空用源目录">
+      </div>
+      <div>
+        <label>&nbsp;</label>
+        <button id="btnPPWrite" type="button" disabled>写入 POTCAR</button>
+      </div>
+    </div>
+  </section>
+</div><!-- /page-pp -->
+
 <div id="page-settings" hidden>
   <section class="card">
     <h2>设置 · 对话模型（调用工具的那个）</h2>
@@ -956,11 +1009,112 @@ document.querySelectorAll("#pageTabs button").forEach((btn) => {
     $("page-rotate").hidden = page !== "rotate";
     $("page-agent").hidden = page !== "agent";
     $("page-history").hidden = page !== "history";
+    $("page-pp").hidden = page !== "pp";
     $("page-settings").hidden = page !== "settings";
     if (page === "history") histRefresh();
+    if (page === "pp") ppRefreshStatus();
     if (page === "settings") settingsLoad();
   };
 });
+
+// ---- 赝势匹配页（v4.9.0）：POSCAR ↔ 本地赝势库 ----
+// 匹配只读；写 POTCAR 是独立动作（confirm=true，绝不覆盖已有文件）。
+let ppMatch = null;
+
+async function ppRefreshStatus() {
+  const el = $("ppStatus");
+  try {
+    const d = await api("/api/pp/status");
+    if (!d.exists) {
+      el.textContent = `赝势库未找到：${d.lib_root} —— 在下面填库路径（只对本次匹配生效），或到 vasp-prep.local.toml 的 [potcar].pp_dir 配置默认库`;
+    } else {
+      el.textContent = `赝势库：${d.lib_root}（${d.n_files} 个 POTCAR，${d.n_elements} 种元素）` +
+        (d.error ? `（扫描警告：${d.error}）` : "");
+    }
+  } catch (e) {
+    el.textContent = "读取赝势库状态失败：" + e.message;
+  }
+}
+
+$("btnPickPPSource").onclick = () => pickDir("source", "ppSource", "btnPickPPSource", "ppStatusLine");
+$("btnPickPPLib").onclick = () => pickDir("source", "ppLib", "btnPickPPLib", "ppStatusLine");
+
+function ppRowHtml(r) {
+  if (r.missing) {
+    return `<tr><td>${r.index}</td><td><b>${r.element}</b></td>` +
+      `<td class="lv-err">库里没有这个元素</td><td>—</td><td>把该元素的 POTCAR 放进库再匹配</td></tr>`;
+  }
+  const ch = r.chosen;
+  const opts = r.candidates.map(c =>
+    `<option value="${c.title}"${c.title === ch.title ? " selected" : ""}>${c.title}${c.enmax ? "（ENMAX " + Math.round(c.enmax) + "）" : ""}</option>`).join("");
+  return `<tr><td>${r.index}</td><td><b>${r.element}</b></td>` +
+    `<td><select class="ppSel" data-el="${r.element}">${opts}</select></td>` +
+    `<td>${ch.enmax ? Math.round(ch.enmax) + " eV" : "?"}</td>` +
+    `<td class="hint">${r.n_candidates} 个候选${r.note ? " · " + r.note : ""}${r.mapped_to ? " · [显式指定]" : ""}</td></tr>`;
+}
+
+function renderPPResult(d) {
+  const rows = d.rows.map(ppRowHtml).join("");
+  const issues = (d.issues || []).map(i =>
+    `<div class="lv-${i.level === "ERROR" ? "err" : i.level.toLowerCase()}">[${i.level}] ${i.message}</div>`).join("");
+  $("ppResult").innerHTML =
+    `<table id="ppTable"><tr><th>#</th><th>元素</th><th>选定 POTCAR（可改）</th><th>ENMAX</th><th>说明</th></tr>${rows}</table>` +
+    issues +
+    `<div class="hint">合计 ENMAX 上限（ENCUT 至少要这么大）：${d.total_enmax ? Math.round(d.total_enmax) + " eV" : "?"} · 源：${d.source}</div>`;
+}
+
+$("btnPPMatch").onclick = async () => {
+  const btn = $("btnPPMatch");
+  const src = $("ppSource").value.trim();
+  if (!src) { $("ppStatusLine").textContent = "请先填源目录或 POSCAR 路径。"; return; }
+  btn.disabled = true;
+  $("ppStatusLine").textContent = "匹配中…（第一次扫大库会慢，之后有缓存）";
+  try {
+    const lib = $("ppLib").value.trim();
+    let q = "?source=" + encodeURIComponent(src);
+    if (lib) q += "&lib=" + encodeURIComponent(lib);
+    const d = await api("/api/pp/match" + q);
+    ppMatch = d;
+    renderPPResult(d);
+    $("btnPPWrite").disabled = !d.ok;
+    $("ppStatusLine").textContent = d.ok
+      ? `匹配成功：${d.chosen.join(" + ")}（库共 ${d.lib_n_files} 个 POTCAR）`
+      : "匹配未通过——缺元素的把 POTCAR 补进库，或在表格里换一个有货的变体";
+  } catch (e) {
+    $("ppStatusLine").textContent = "匹配失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$("btnPPWrite").onclick = async () => {
+  if (!ppMatch || !ppMatch.ok) return;
+  const btn = $("btnPPWrite");
+  btn.disabled = true;
+  try {
+    // 表格下拉里选的变体 → mapping 原样回传（都是库里真实存在的 TITEL）
+    const mapping = {};
+    document.querySelectorAll("#ppTable select.ppSel").forEach((s) => {
+      mapping[s.dataset.el] = s.value;
+    });
+    const outDir = $("ppOutDir").value.trim() ||
+      ppMatch.source.split(/[\\/]/).slice(0, -1).join("/");
+    const body = {
+      source: ppMatch.source,
+      out_dir: outDir,
+      lib: $("ppLib").value.trim() || undefined,
+      mapping,
+      confirm: true,
+    };
+    const d = await api("/api/pp/write", { method: "POST", body: JSON.stringify(body) });
+    $("ppStatusLine").textContent =
+      `已写入 ${d.potcar}（${(d.bytes / 1024).toFixed(0)} KB，${d.titles.join(" + ")}）· 清单 ${d.spec}`;
+  } catch (e) {
+    $("ppStatusLine").textContent = "写入失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+};
 
 // ---- 打开“人该看的目录”（后端调资源管理器，浏览器做不到） ----
 document.querySelectorAll(".openbar button").forEach((btn) => {

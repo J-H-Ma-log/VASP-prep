@@ -70,6 +70,7 @@ from .errors import (
 from .incar import DANGEROUS_KEYS, INCAR_TYPES, build_incar, parse_incar
 from .nl import text_to_recipe
 from .poscar import read_poscar
+from .potcar import match_poscar, write_potcar_for
 from .prep import DEFAULT_AUDIT, build_parser as build_prep_parser, run as prep_run
 from .recipe import load_recipe
 from .report import make_diff
@@ -1175,6 +1176,73 @@ def search_history(args: dict, ctx: dict | None = None) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 赝势匹配工具（v4.9.0）：POSCAR ↔ 本地赝势库，不写盘的匹配 + 独立写 POTCAR
+# ---------------------------------------------------------------------------
+
+def _potcar_rows_compact(result: dict) -> dict:
+    """match_poscar 的行瘦身：candidates 只留 title/enmax（路径太大）。"""
+    for row in result.get("rows", []):
+        row["candidates"] = [
+            {"title": c.get("title"), "enmax": c.get("enmax")}
+            for c in row.get("candidates", [])
+        ]
+    return result
+
+
+def match_potcar(args: dict) -> dict:
+    """把 POSCAR 的元素序列与本地赝势库匹配（只读）：每元素变体、ENMAX、合计。"""
+    source = str(args["source"]).strip()
+    if not source:
+        raise ToolError("invalid-input", "source 不能为空：给 POSCAR 所在目录或文件路径",
+                        field="source")
+    from .config import load as config_load
+    cfg = config_load()
+    lib_root = str(args.get("lib") or "").strip() or cfg.potcar.pp_dir
+    mapping_raw = args.get("mapping")
+    mapping = ({str(k): str(v) for k, v in mapping_raw.items()}
+               if isinstance(mapping_raw, dict) and mapping_raw else None)
+    try:
+        result = match_poscar(source, lib_root, mapping=mapping)
+    except (StructureError, PolicyError, InputError) as exc:
+        raise ToolError("match-failed", str(exc), field="source") from exc
+    return _potcar_rows_compact(result)
+
+
+def write_potcar(args: dict) -> dict:
+    """按匹配结果把 POTCAR（+POTCAR.spec）写进算例目录（会写文件！）。
+
+    必须先跑 match_potcar 看清变体，confirm=true 才落盘；已有 POTCAR
+    绝不覆盖（overwrite=true 显式要求才行）。
+    """
+    if not args.get("confirm"):
+        raise ToolError("write-not-confirmed",
+                        "write_potcar 会写用户磁盘：必须 confirm=true"
+                        "（先用 match_potcar 确认变体与 ENMAX）")
+    source = str(args["source"]).strip()
+    out_dir = str(args.get("out_dir") or "").strip()
+    if not out_dir or ".." in Path(out_dir).parts:
+        raise ToolError("invalid-path",
+                        "out_dir 不合法：不能为空，也不能包含 ..", field="out_dir")
+    from .config import load as config_load
+    cfg = config_load()
+    lib_root = str(args.get("lib") or "").strip() or cfg.potcar.pp_dir
+    mapping_raw = args.get("mapping")
+    mapping = ({str(k): str(v) for k, v in mapping_raw.items()}
+               if isinstance(mapping_raw, dict) and mapping_raw else None)
+    overwrite = bool(args.get("overwrite", False))
+    try:
+        result = write_potcar_for(source, lib_root, out_dir, mapping=mapping,
+                                  overwrite=overwrite)
+    except FileConflict as exc:
+        raise ToolError("potcar-exists",
+                        f"目标目录已有 POTCAR，拒绝覆盖：{exc}"
+                        "（确要重写请 overwrite=true）") from exc
+    except (StructureError, PolicyError, InputError) as exc:
+        raise ToolError("write-failed", str(exc), field="source") from exc
+    return result
+
+
+# ---------------------------------------------------------------------------
 # 工具注册表 + OpenAI/MCP 两种 schema 视图
 # ---------------------------------------------------------------------------
 
@@ -1486,6 +1554,46 @@ _register(
     }, ["query"]),
     search_history,
     mutating=False,
+)
+
+_register(
+    "match_potcar",
+    "把 POSCAR 与本地赝势库匹配（只读）：每个元素给出候选 POTCAR 变体、默认选择、"
+    "ENMAX 与全部元素的 ENMAX 合计（ENCUT 下限）。库缺元素不算错，会在 rows 里标"
+    " missing 并给 issues=ERROR——先补库或用 mapping 指定，再谈写盘。",
+    _schema({
+        "source": {"type": "string", "minLength": 1,
+                   "description": "POSCAR 所在目录（或 POSCAR/CONTCAR 文件路径）"},
+        "lib": {"type": "string", "minLength": 1,
+                "description": "可选：赝势库目录，覆盖配置 [potcar].pp_dir"},
+        "mapping": {"type": "object",
+                    "description": "可选：元素→TITEL 显式指定（TITEL 必须真实存在于库，"
+                                   "如 {'Mo': 'Mo_sv'}）"},
+    }, ["source"]),
+    match_potcar,
+    mutating=False,
+)
+
+_register(
+    "write_potcar",
+    "按匹配结果把 POTCAR（+POTCAR.spec 清单）写进算例目录（会写文件！）。"
+    "必须 confirm=true；先跑 match_potcar 核对变体；目标目录已有 POTCAR 时拒绝，"
+    "确要重写加 overwrite=true。",
+    _schema({
+        "source": {"type": "string", "minLength": 1,
+                   "description": "POSCAR 所在目录或文件路径"},
+        "out_dir": {"type": "string", "minLength": 1,
+                    "description": "目标算例目录（POTCAR 写到它下面；空目录会自动创建）"},
+        "confirm": {"type": "boolean",
+                    "description": "必须为 true：表示人已看过 match_potcar 结果并同意"},
+        "lib": {"type": "string", "minLength": 1,
+                "description": "可选：赝势库目录，覆盖配置"},
+        "mapping": {"type": "object", "description": "可选：元素→TITEL 显式指定"},
+        "overwrite": {"type": "boolean", "default": False,
+                      "description": "已有 POTCAR 时是否允许重写（默认 false=拒绝）"},
+    }, ["source", "out_dir", "confirm"]),
+    write_potcar,
+    mutating=True,
 )
 
 

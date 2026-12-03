@@ -87,6 +87,18 @@ class DbConfig:
 
 
 @dataclass
+class PotcarConfig:
+    """赝势库（POSCAR ↔ POTCAR 匹配用，v4.9.0）。
+
+    pp_dir 指向"库的那一层"（如 potpaw_PBE.54/），其下按元素名分子目录、
+    每个子目录里一个 POTCAR。默认读环境变量 VASP_PP_DIR（超算惯例），
+    没有→ ~/Optpaw_PBE.54。网页/CLI 里也可以每次显式指定，不依赖这里。
+    """
+
+    pp_dir: str = field(default_factory=lambda: os.environ.get("VASP_PP_DIR") or "~/Optpaw_PBE.54")
+
+
+@dataclass
 class LlmConfig:
     """本地模型（或任何 OpenAI 兼容端点）的连接参数。
 
@@ -184,6 +196,7 @@ class Config:
     ui: UiConfig = field(default_factory=UiConfig)
     batch: BatchConfig = field(default_factory=BatchConfig)
     db: DbConfig = field(default_factory=DbConfig)
+    potcar: PotcarConfig = field(default_factory=PotcarConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     # v4.7.0：用户自定义的对话端点配置（设置页保存的），键=名字（如 "my-deepseek"），
@@ -261,6 +274,9 @@ def _apply_data(cfg: Config, data: dict) -> None:
     cfg.db.mp_api = str(db.get("mp_api", cfg.db.mp_api)).rstrip("/")
     cfg.db.mp_api_key_env = str(db.get("mp_api_key_env", cfg.db.mp_api_key_env))
     cfg.db.mp_api_key = str(db.get("mp_api_key", cfg.db.mp_api_key))
+
+    pc = data.get("potcar", {})
+    cfg.potcar.pp_dir = str(pc.get("pp_dir", cfg.potcar.pp_dir))
 
     ll = data.get("llm", {})
     cfg.llm.enabled = bool(ll.get("enabled", cfg.llm.enabled))
@@ -474,6 +490,19 @@ def _set_section_key(section: str, updates: dict[str, str | None]) -> Path:
     return LOCAL_CONFIG_FILE
 
 
+def save_local_potcar_dir(pp_dir: str) -> Path:
+    """把赝势库根目录写进 local.toml 的 [potcar].pp_dir（v4.9.0 设置/匹配页用）。
+
+    调用方负责同时更新内存里的 CFG.potcar.pp_dir，让它立即生效。
+    """
+    pp_dir = (pp_dir or "").strip()
+    if not pp_dir:
+        raise ValueError("赝势库目录不能为空")
+    if "\x00" in pp_dir:
+        raise ValueError("赝势库目录含非法字符")
+    return _set_section_key("potcar", {"pp_dir": pp_dir})
+
+
 def save_local_llm_endpoint(base_url: str, model: str, api_key: str | None = None) -> Path:
     """把"当前使用的对话端点"写进 local.toml 的 [llm]（v4.7.0 设置页"应用"）。
 
@@ -606,6 +635,7 @@ def as_dict(cfg: Config) -> dict:
         "db": {"mp_api": cfg.db.mp_api,
                "mp_api_key_env": cfg.db.mp_api_key_env,
                "mp_api_key_set": bool(cfg.db.mp_api_key)},
+        "potcar": {"pp_dir": cfg.potcar.pp_dir},
         "agent": {"context_chars": cfg.agent.context_chars,
                   "keep_recent": cfg.agent.keep_recent},
         # 记忆层同样永不输出 api_key；远程端点是否已确认也如实上报

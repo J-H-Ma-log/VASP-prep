@@ -956,5 +956,116 @@ class TestSettings(TestWeb):
         self.assertIn("confirm_remote", d["error"])
 
 
+_PP_HEAD = "  TITEL  = PAW_PBE {title} 06Sep2000\n   ENMAX  =  {enmax:.3f} eV\n"
+
+
+class TestPP(unittest.TestCase):
+    """赝势匹配页（v4.9.0）：/api/pp/status、/api/pp/match、/api/pp/write。
+
+    独立起服务器（不复用 TestWeb 的），因为要往 tmp 里放迷你赝势库。
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        webui.CFG.llm.enabled = False
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), webui.Handler)
+        cls.port = cls.srv.server_address[1]
+        cls.thread = threading.Thread(target=cls.srv.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.srv.shutdown()
+        cls.srv.server_close()
+
+    def setUp(self) -> None:
+        tmp_root = ROOT / "tests" / "_tmp"
+        tmp_root.mkdir(parents=True, exist_ok=True)
+        self.tmp = tmp_root / f"ppweb_{uuid.uuid4().hex[:10]}"
+        self.tmp.mkdir(parents=True, exist_ok=False)
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.lib = self.tmp / "pp"
+        for elem, title, enmax in (("Mo", "Mo", 244.0), ("Mo_sv", "Mo_sv", 300.0),
+                                   ("S", "S", 213.0)):
+            (self.lib / elem).mkdir(parents=True)
+            (self.lib / elem / "POTCAR").write_text(
+                _PP_HEAD.format(title=title, enmax=enmax), encoding="utf-8")
+        self.src = self.tmp / "case"
+        self.src.mkdir()
+        (self.src / "POSCAR").write_text(MOS2_POSCAR, encoding="utf-8")
+
+    def _url(self, path: str) -> str:
+        return f"http://127.0.0.1:{self.port}{path}"
+
+    def _get(self, path: str):
+        with urllib.request.urlopen(self._url(path), timeout=30) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+
+    def _post(self, path: str, payload: dict):
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(self._url(path), data=body,
+                                     headers={"Content-Type": "application/json"},
+                                     method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_status_reports_configured_lib(self):
+        status, d = self._get("/api/pp/status")
+        self.assertEqual(status, 200)
+        self.assertTrue(d["ok"])
+        self.assertIn("lib_root", d)        # 没配真库也不炸，exists 字段如实
+        self.assertIn("exists", d)
+
+    def test_match_full_lib_ok(self):
+        q = "?source=" + urllib.parse.quote(str(self.src)) \
+            + "&lib=" + urllib.parse.quote(str(self.lib))
+        status, d = self._get("/api/pp/match" + q)
+        self.assertEqual(status, 200)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["chosen"], ["Mo", "S"])      # 默认优先级选纯 Mo
+        self.assertEqual(len(d["rows"]), 2)
+        self.assertEqual(d["rows"][0]["n_candidates"], 2)   # Mo 有 _sv 变体
+        self.assertIsNotNone(d["total_enmax"])
+
+    def test_match_missing_element_soft_error(self):
+        broken = self.tmp / "pp_no_s" / "Mo"
+        (self.tmp / "pp_no_s").mkdir()
+        shutil.copytree(self.lib / "Mo", broken)
+        q = "?source=" + urllib.parse.quote(str(self.src)) \
+            + "&lib=" + urllib.parse.quote(str(self.tmp / "pp_no_s"))
+        status, d = self._get("/api/pp/match" + q)
+        self.assertEqual(status, 200)                       # 匹配不抛，软失败
+        self.assertFalse(d["ok"])                           # 网页据此锁写入按钮
+        self.assertTrue(any(i["level"] == "ERROR" for i in d["issues"]))
+
+    def test_write_requires_confirm_then_writes(self):
+        out = self.tmp / "out"
+        status, d = self._post("/api/pp/write", {
+            "source": str(self.src), "out_dir": str(out),
+            "lib": str(self.lib)})
+        self.assertEqual(status, 400)
+        self.assertIn("confirm", d["error"])
+        status, d = self._post("/api/pp/write", {
+            "source": str(self.src), "out_dir": str(out),
+            "lib": str(self.lib), "confirm": True})
+        self.assertEqual(status, 200, d)
+        self.assertTrue((out / "POTCAR").exists())
+        self.assertTrue((out / "POTCAR.spec").exists())
+
+    def test_write_refuses_overwrite(self):
+        out = self.tmp / "out2"
+        out.mkdir()
+        (out / "POTCAR").write_text("旧的", encoding="utf-8")
+        status, d = self._post("/api/pp/write", {
+            "source": str(self.src), "out_dir": str(out),
+            "lib": str(self.lib), "confirm": True})
+        self.assertEqual(status, 400)
+        self.assertIn("已存在", d["error"])
+        self.assertEqual((out / "POTCAR").read_text(encoding="utf-8"), "旧的")
+
+
 if __name__ == "__main__":
     unittest.main()

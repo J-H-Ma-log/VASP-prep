@@ -1,8 +1,58 @@
-# 版本历史（v1 → v4.8.1）
+# 版本历史（v1 → v4.9.0）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v4.9.0 — 赝势匹配：POSCAR ↔ 赝势库自动配对（2026-12-03）
+
+**背景**：手配 POTCAR 是新手最容易翻车的步骤——元素顺序写错、变体
+选错（Mo 与 Mo_sv 的 ENCUT 差一截）、库里缺元素照样拼出半截文件。
+v6 路线图的第一块拼图：用户把赝势库放进一个文件夹，工具自己配对。
+
+**新增**
+
+- `vasp_core/potcar.py`（202 → ~500 行）：
+  - `scan_library_cached` + 指纹缓存（文件数 + 最新 mtime_ns + 总字节）；
+    同 mtime 粒度内改文件靠总字节数兜底也能触发重建。
+  - `match_poscar(source, lib_root, *, mapping, priority)`：逐元素匹配
+    变体（默认优先级 `_pv → 纯名 → _sv → _d → _h → _3 → _2 → _s`），
+    返回匹配表 rows / chosen / total_enmax / issues / ok；mapping 指定
+    库里不存在的 TITEL 硬报错；缺元素软失败（表格照常出、issues 标
+    ERROR）——预览要能看见缺什么。
+  - `write_potcar_for(..., overwrite)`：拼接 POTCAR + POTCAR.spec，
+    原子写；已有 POTCAR 一律 FileConflict，显式 overwrite 才覆盖。
+  - CLI：`python -m vasp_core.potcar <POSCAR或目录> [--lib DIR]
+    [--write] [--out DIR] [--map 元素=TITEL]... [--json]`。
+- `vasp_core/config.py`：`PotcarConfig`（`[potcar].pp_dir`，env
+  `VASP_PP_DIR` 回退）+ `save_local_potcar_dir`。
+- `vasp_core/service.py`：`potcar_status` / `match_potcar_service` /
+  `write_potcar_service`。
+- `vasp_core/webui.py`：`GET /api/pp/status`、`GET /api/pp/match`
+  （?map=Mo=Mo_sv 多值 mapping）、`POST /api/pp/write`（confirm 必填）。
+- 网页第 9 页签「赝势匹配」：状态行、源/库目录（带目录选择）、匹配表
+  （每元素变体下拉 + issues + ENMAX 合计）、写入；缺元素锁写入按钮。
+- 智能体工具 `match_potcar`（只读）与 `write_potcar`（mutating，
+  confirm 闸）→ 工具表 17 → 19；`vasp_mcp` selftest 同步 19。
+- 文档：README §23、docs/赝势匹配.md（新）。
+
+**修复**
+
+- `/api/pp/match` 不再把匹配表自带的 `ok` 覆盖成 `true`——缺元素时
+  网页靠它锁写入按钮（端到端测试抓的）。
+
+**验证**
+
+- `test_potcar_match.py`（新，13 项）：变体选择、优先级、mapping 硬
+  校验、指纹缓存重建（改文件后 rebuild）、缺元素软失败、confirm 闸、
+  拒绝覆盖、default_lib_root。
+- `test_webui.py` 赝势页 5 项（共 106）：status 形状、完整库匹配
+  chosen=["Mo","S"]、缺元素 200+ok=false、write confirm 闸 + 落盘
+  POTCAR/POTCAR.spec、已有 POTCAR 拒绝且内容不动。
+- `test_tools` / `test_agent_tools` 注册与 dispatch 用例同步 19 工具。
+- 全量测试零新增失败（基线仅剩 test_db 3 项：本机已配 MP key）。
+- 版本四处同步 4.9.0（`__init__` / webui Server 头 / CITATION.cff /
+  README bibtex）。
 
 ## v4.8.1 — 设置页 key 直通：云端预设配 key 不再靠猜（2026-12-02）
 

@@ -59,6 +59,13 @@ class HttpReasonTests(unittest.TestCase):
         self.assertIn("404", msg)
         self.assertIn("/v1", msg)
 
+    def test_402_maps_to_balance_not_key(self) -> None:
+        """402 容易被误当成 key/地址问题：必须点破"余额不足"。"""
+        msg = llm._http_reason(_http_error(402))
+        self.assertIn("402", msg)
+        self.assertIn("余额", msg)
+        self.assertNotIn("API key", msg)
+
     def test_other_codes_stay_generic(self) -> None:
         msg = llm._http_reason(_http_error(502))
         self.assertIn("502", msg)

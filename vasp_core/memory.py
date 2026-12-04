@@ -55,7 +55,7 @@ from .config import MemoryConfig, ROOT
 __all__ = [
     "MemoryUnavailable", "EmbeddingClient", "VectorStore", "open_store",
     "resolve_endpoint", "is_remote", "index_runs", "main", "DEFAULT_BASES",
-    "DEFAULT_MODELS", "default_model",
+    "DEFAULT_MODELS", "default_model", "balance_hint",
 ]
 
 # 两个内置端点：base_url 留空时按 backend 推断
@@ -75,6 +75,22 @@ DEFAULT_MODELS = {
 def default_model(backend: str) -> str:
     """后端对应的默认 embedding 模型；未知后端回落到 bge-m3。"""
     return DEFAULT_MODELS.get((backend or "").strip().lower(), DEFAULT_MODELS["ollama"])
+
+
+def balance_hint(text: str) -> str:
+    """402/余额不足时给一句用户能照着做的提示；其它错误返回空串。
+
+    硅基流动的免费 embedding（bge-m3）也要求账户余额 ≥ 0：
+    余额为 0 时返回 402 {"code":30001,"message":"Sorry, your account
+    balance is insufficient"}。只说"测试失败"用户会以为是 key 或地址错，
+    所以这里点破是"余额"，并给出可执行动作（充 ¥1）与本地兜底说明。
+    """
+    low = (text or "").lower()
+    if ("402" in low or "balance" in low or "insufficient" in low
+            or "余额" in low or "欠费" in low):
+        return ("云端账户余额 ≤ 0：硅基流动连免费 bge-m3 也要求余额为正，"
+                "充值任意金额（¥1 即可）后重试；这期间自动使用本地 Ollama。")
+    return ""
 
 _MAX_STORED_TEXT = 20000   # 单条入库文本上限（工具结果已被上游截到 6000，这是保险丝）
 _MAX_SCAN_ROWS = 20000     # 检索时最多扫描的行数（量级远超正常用法）

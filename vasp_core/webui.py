@@ -301,7 +301,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/6.1.1"
+    server_version = "vasp-prep/6.1.2"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -866,7 +866,9 @@ class Handler(BaseHTTPRequestHandler):
                         except memory_mod.MemoryUnavailable as lexc:
                             raise PrepError(f"{exc}；本地 Ollama 也不可用（{lexc}）") from exc
                         return self._json(200, {"ok": True, "fallback": True,
-                                                "cloud_error": str(exc), **linfo})
+                                                "cloud_error": str(exc),
+                                                "hint": memory_mod.balance_hint(str(exc)),
+                                                **linfo})
                     raise PrepError(str(exc)) from exc
                 return self._json(200, {"ok": True, **info})
             if path == "/api/memory/config":

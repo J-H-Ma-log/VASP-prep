@@ -2550,6 +2550,7 @@ $("btnMemTest").onclick = async () => {
     })});
     $("memStatusLine").textContent = d.fallback
       ? `云端不可用：${d.cloud_error}；已自动改用本地 Ollama（${d.model}，${d.dims} 维，${d.latency_ms} ms）`
+        + (d.hint ? "\n" + d.hint : "")
       : `连接成功：${d.model} 输出 ${d.dims} 维向量（${d.latency_ms} ms）`;
   } catch (e) {
     $("memStatusLine").textContent = "测试失败：" + e.message;

@@ -62,6 +62,10 @@ class Base(unittest.TestCase):
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
         # 配置里把 batches 指到临时目录，避免污染真实 batches/
         self.cfg = config.Config()
+        # 测试绝不走真实 LLM：默认 Config 的 llm 指向本地 Ollama，机器上
+        # Ollama 一启动，每个 batch 预览都会真跑模型（每次 ~8s 且不确定）。
+        # 关掉后 understand() 走离线规则，结果稳定也快。
+        self.cfg.llm.enabled = False
         self.cfg.paths.batches_dir = str(self.tmp / "batches")
         self.root = self.tmp / "mats"
         self.root.mkdir()

@@ -964,6 +964,33 @@ class TestSettings(TestWeb):
         self.assertEqual(status, 400)
         self.assertIn("confirm_remote", d["error"])
 
+    def test_memory_test_reports_local_fallback(self):
+        """云端 402 但本地可用时，测试连接要报"实际可用"而不是只报云端错。"""
+        calls = []
+
+        class FakeClient:
+            def __init__(self, base_url, model, api_key=None, timeout=30):
+                self.base_url = base_url
+                self.model = model
+
+            def probe(self):
+                calls.append(self.base_url)
+                if "siliconflow" in self.base_url:
+                    raise memory_mod.MemoryUnavailable(
+                        "embedding 服务返回 HTTP 402：余额不足")
+                return {"base_url": self.base_url, "model": self.model,
+                        "dims": 1024, "latency_ms": 5}
+
+        with mock.patch.object(webui.memory_mod, "EmbeddingClient", FakeClient):
+            status, d = self._post("/api/memory/test", {
+                "backend": "siliconflow", "confirm_remote": True,
+                "api_key": "sk-x"})
+        self.assertEqual(status, 200)
+        self.assertTrue(d["fallback"])
+        self.assertIn("余额不足", d["cloud_error"])
+        self.assertEqual(d["model"], "bge-m3")
+        self.assertTrue(any("11434" in c for c in calls))
+
 
 _PP_HEAD = "  TITEL  = PAW_PBE {title} 06Sep2000\n   ENMAX  =  {enmax:.3f} eV\n"
 

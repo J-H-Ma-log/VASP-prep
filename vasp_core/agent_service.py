@@ -325,6 +325,24 @@ def stop(session_id: str | None = None) -> dict:
     return {"ok": True, "state": session.state, "session_id": session.id}
 
 
+def _free_out_dir(base: Path) -> Path:
+    """给写入目标找一个不存在的名字：base、base_2、base_3……
+
+    【为什么自动加 _2】网页上写的是"同名自动加 _2，绝不覆盖旧结果"。
+    v6.1.0 及以前 write() 只会抛 FileConflict（页面承诺没兑现），
+    用户留空输出名称时更是直接报"输出名称不能为空"——
+    v6.1.1 起：空名字回退到 `<源目录名>_out`，重名自动加后缀，
+    绝不覆盖已有目录。
+    """
+    if not base.exists():
+        return base
+    for i in range(2, 1000):
+        cand = base.with_name(f"{base.name}_{i}")
+        if not cand.exists():
+            return cand
+    raise FileConflict(f"同名目录太多（{base.name} 已到 _999），换个输出名称吧")
+
+
 def write(session_id: str, name: str, cfg: Config) -> dict:
     """把暂存文件落成 runs/<名称>/（新目录，绝不覆盖）；只有用户点「写入」走这里。
 
@@ -340,10 +358,11 @@ def write(session_id: str, name: str, cfg: Config) -> dict:
         raise AgentServiceError("会话还在运行，等它结束（或先停止）再写入")
     cleaned = _clean_run_name(name)
     if not cleaned:
-        raise AgentServiceError("输出名称不能为空（不能全是特殊字符）")
-    out_dir = (ROOT / cfg.paths.default_output / cleaned).resolve()
-    if out_dir.exists():
-        raise FileConflict(f"目标目录已存在：{out_dir}（换个名称；绝不覆盖已有算例）")
+        if (name or "").strip():
+            raise AgentServiceError("输出名称不能全是特殊字符（换个普通名字，或直接留空）")
+        # 留空 = 源目录名_out（网页上的提示，v6.1.1 起真正兑现）
+        cleaned = _clean_run_name(session.source.name + "_out") or "agent_out"
+    out_dir = _free_out_dir((ROOT / cfg.paths.default_output / cleaned).resolve())
     meta = {"task": session.task, "model": session.model,
             "finished_at": session.finished_at or ""}
     from .tools import _agent_report  # 复用会话报告构造（含最新校验结果）

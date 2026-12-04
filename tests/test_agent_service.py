@@ -261,16 +261,30 @@ class TestWrite(ServiceBase):
             {d["out_dir"] for d in s["written_dirs"]},
             {out1["out_dir"], out2["out_dir"]})
 
-    def test_write_conflicting_dir_rejected(self):
+    def test_write_conflicting_dir_gets_suffix(self):
+        """v6.1.1：同名目录不再报错，自动加 _2（网页承诺的行为），绝不覆盖。"""
         self.loop_edits_incar()
         s0 = agent_service.start(str(self.src), "任务", self.cfg)
         self.wait_state({"pending_write"})
         existing = self.tmp / self.cfg.paths.default_output / "agent_out3"
         existing.mkdir(parents=True)
-        with self.assertRaises(FileConflict):
-            agent_service.write(s0["session_id"], "agent_out3", self.cfg)
-        # 目录没有被塞进文件
+        out = agent_service.write(s0["session_id"], "agent_out3", self.cfg)
+        self.assertEqual(Path(out["out_dir"]).name, "agent_out3_2")
+        # 旧目录原样保留（没被塞进任何文件）
         self.assertEqual(list(existing.iterdir()), [])
+        self.assertTrue((Path(out["out_dir"]) / "POSCAR").exists())
+
+    def test_write_empty_name_uses_source_dir_out(self):
+        """留空 = 源目录名_out（v6.1.1 兑现网页提示）。"""
+        self.loop_edits_incar()
+        s0 = agent_service.start(str(self.src), "任务", self.cfg)
+        self.wait_state({"pending_write"})
+        out = agent_service.write(s0["session_id"], "", self.cfg)
+        self.assertEqual(Path(out["out_dir"]).name, self.src.name + "_out")
+        self.assertTrue((Path(out["out_dir"]) / "POSCAR").exists())
+        # 再写一次：自动变成 _2
+        out2 = agent_service.write(s0["session_id"], "", self.cfg)
+        self.assertEqual(Path(out2["out_dir"]).name, self.src.name + "_out_2")
 
     def test_write_while_running_rejected(self):
         self.loop_waits_for_cancel()

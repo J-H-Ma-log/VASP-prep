@@ -214,7 +214,10 @@ def _memory_store():
 
 def _memory_public() -> dict:
     """记忆层配置的对外视图：永不返回 api_key 本身，只有"是否已配"。"""
-    return {"backend": CFG.memory.backend, "model": CFG.memory.model,
+    backend = (CFG.memory.backend or "").strip().lower()
+    model = (CFG.memory.model or "").strip() or memory_mod.default_model(backend)
+    return {"backend": CFG.memory.backend, "model": model,
+            "model_auto": not (CFG.memory.model or "").strip(),
             "base_url": CFG.memory.base_url, "api_key_set": bool(CFG.memory.api_key),
             "confirm_remote": CFG.memory.confirm_remote}
 
@@ -298,7 +301,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/6.0.0"
+    server_version = "vasp-prep/6.0.1"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -829,9 +832,12 @@ class Handler(BaseHTTPRequestHandler):
                 # 设置页记忆层"测试连接"：临时 MemoryConfig 探活（不落盘、
                 # 不重建单例），返回 embedding 维度与延迟。
                 mm = dict(data or {})
+                probe_backend = str(mm.get("backend") or CFG.memory.backend)
+                probe_model = (str(mm.get("model") or "").strip()
+                               or memory_mod.default_model(probe_backend))
                 probe_cfg = config_mod.MemoryConfig(
-                    backend=str(mm.get("backend") or CFG.memory.backend),
-                    model=str(mm.get("model") or CFG.memory.model),
+                    backend=probe_backend,
+                    model=probe_model,
                     base_url=str(mm.get("base_url") or "").strip(),
                     api_key=str(mm.get("api_key") or "").strip(),
                     api_key_env=CFG.memory.api_key_env,
@@ -850,7 +856,11 @@ class Handler(BaseHTTPRequestHandler):
                 # 设置页记忆层"应用"：写 [memory] + 同步内存 CFG + 重建记忆库
                 # 单例（backend/端点变了必须重建，旧的 sqlite 连接不能带新配置）。
                 backend = data.get("backend")
+                # 模型不再由用户选：网页不传 model 时写空串（= 按后端自动），
+                # 同时清掉 local.toml 里可能残留的旧模型名。
                 model = data.get("model")
+                if model is None:
+                    model = ""
                 base_url = data.get("base_url")
                 api_key = data.get("api_key")
                 confirm_remote = data.get("confirm_remote")

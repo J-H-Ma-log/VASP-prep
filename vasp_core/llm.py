@@ -75,8 +75,21 @@ class ProbeResult:
 # ---------------------------------------------------------------------------
 # 1) 探活：GET /models。只读、不加载模型（Ollama 在列表里不等于已加载进显存）
 # ---------------------------------------------------------------------------
-def _get_json(url: str, timeout: float) -> dict:
-    req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
+def _api_key(cfg: Config) -> str:
+    """取出真正要发的 key；本地占位值 "ollama" 视作没有 key。
+
+    历史坑：probe/list_models 早期版本完全不带 Authorization 头，云端端点
+    （DeepSeek 等）一律 401——key 明明是对的，测试连接永远失败。
+    """
+    key = (cfg.llm.api_key or "").strip()
+    return "" if key in ("", "ollama") else key
+
+
+def _get_json(url: str, timeout: float, api_key: str = "") -> dict:
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, method="GET", headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
     return json.loads(raw.decode("utf-8", errors="replace"))
@@ -85,16 +98,66 @@ def _get_json(url: str, timeout: float) -> dict:
 def _http_reason(exc: urllib.error.HTTPError) -> str:
     """把探活遇到的 HTTP 状态码翻译成"用户能照着修"的一句话。
 
-    401/403 = key 问题；404 = 地址拼错（多半是漏了 /v1）；其余原样带码。
+    401/403 = key 问题（顺带带上端点自己说的话，方便区分"key 无效"和
+    "余额不足"）；404 = 地址拼错（多半是漏了 /v1）；其余原样带码。
     """
     code = exc.code
+    detail = ""
+    try:
+        raw = exc.read().decode("utf-8", errors="replace")
+        # 常见形状：{"error": {"message": "..."}} / {"message": "..."}
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                detail = str(err["message"])
+            elif body.get("message"):
+                detail = str(body["message"])
+        detail = (detail or raw).strip().replace("\n", " ")[:160]
+    except Exception:  # noqa: BLE001 - 读不到错误体不影响主判断
+        detail = ""
+    tail = f"（端点说：{detail}）" if detail else ""
     if code in (401, 403):
         return (f"HTTP {code}：API key 无效或没填——云端端点要填真实的 key"
-                f"（本地 Ollama 不需要 key）；请检查后重试")
+                f"（本地 Ollama 不需要 key）；请检查后重试{tail}")
     if code == 404:
         return (f"HTTP {code}：地址不对——检查 base_url 是否以 /v1 结尾"
-                f"（例如 https://api.deepseek.com/v1）")
-    return f"HTTP {code}（端点返回错误，确认地址与服务状态）"
+                f"（例如 https://api.deepseek.com/v1）{tail}")
+    return f"HTTP {code}（端点返回错误，确认地址与服务状态）{tail}"
+
+
+_ALIAS_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}
+
+
+def _chat_probe_ok(cfg: Config, model: str, timeout: float) -> bool:
+    """模型名不在 /models 列表里时，用一次 1-token 请求确认服务端别名。
+
+    DeepSeek 这类云端服务的 /models 列表常常滞后于文档：配置 deepseek-chat、
+    列表里只有 deepseek-flash，但请求 deepseek-chat 仍然 200（服务端别名）。
+    只看列表会把"能用"误判成"离线"。结果缓存 120 秒：/api/status 每次刷新
+    都会探活，不能让一次别名探测拖慢每个页面。
+    """
+    base = cfg.llm.base_url.rstrip("/")
+    ck = (base, model)
+    now = time.time()
+    hit = _ALIAS_CACHE.get(ck)
+    if hit is not None and now - hit[0] < 120:
+        return hit[1]
+    payload = {"model": model,
+               "messages": [{"role": "user", "content": "ping"}],
+               "temperature": 0, "stream": False, "max_tokens": 1}
+    try:
+        data = _post_json(f"{base}/chat/completions", payload,
+                          timeout=min(max(timeout, 5.0), 15.0),
+                          api_key=_api_key(cfg))
+        ok = isinstance(data, dict) and bool(data.get("choices"))
+    except Exception:  # noqa: BLE001 - 探活失败就是不可用
+        ok = False
+    _ALIAS_CACHE[ck] = (now, ok)
+    return ok
 
 
 def probe(cfg: Config, timeout: float = 3.0, model: str | None = None) -> ProbeResult:
@@ -108,7 +171,7 @@ def probe(cfg: Config, timeout: float = 3.0, model: str | None = None) -> ProbeR
     base = cfg.llm.base_url.rstrip("/")
     t0 = time.time()
     try:
-        data = _get_json(f"{base}/models", timeout=timeout)
+        data = _get_json(f"{base}/models", timeout=timeout, api_key=_api_key(cfg))
     except urllib.error.HTTPError as exc:
         return ProbeResult(False, base, reason=_http_reason(exc),
                            elapsed_ms=int((time.time() - t0) * 1000))
@@ -124,6 +187,13 @@ def probe(cfg: Config, timeout: float = 3.0, model: str | None = None) -> ProbeR
     # 名字容错：配置写 qwen2.5-coder:7b，服务里可能是同名的 :latest
     matched = any(i == want or i.split(":")[0] == want.split(":")[0] for i in ids)
     if not matched:
+        # v6.0.1：列表可能滞后于服务端别名（deepseek-chat → deepseek-flash），
+        # 先真发一个 1-token 请求再下结论。
+        if _chat_probe_ok(cfg, want, timeout):
+            return ProbeResult(
+                True, base, models=ids,
+                reason=f"服务在线（模型 {want!r} 是服务端别名，/models 列表里没有但请求成功）",
+                elapsed_ms=int((time.time() - t0) * 1000))
         return ProbeResult(False, base, models=ids,
                            reason=f"服务在线，但没有找到模型 {want!r}；可用：{', '.join(ids) or '（空）'}",
                            elapsed_ms=int((time.time() - t0) * 1000))
@@ -141,7 +211,7 @@ def list_models(cfg: Config, timeout: float = 3.0) -> dict:
     base = cfg.llm.base_url.rstrip("/")
     t0 = time.time()
     try:
-        data = _get_json(f"{base}/models", timeout=timeout)
+        data = _get_json(f"{base}/models", timeout=timeout, api_key=_api_key(cfg))
     except urllib.error.HTTPError as exc:
         return {"available": False, "base_url": base, "models": [],
                 "reason": _http_reason(exc)}

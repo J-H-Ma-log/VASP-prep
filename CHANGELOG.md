@@ -1,8 +1,50 @@
-# 版本历史（v1 → v6.0.0）
+# 版本历史（v1 → v6.0.1）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v6.0.1 — 云端模型直连 + embedding 自动（2026-12-04）
+
+**背景**：用户反馈两件事——DeepSeek 云端模型"还是连不上"（设置页
+「测试连接」永远 401，可 key 是刚复制的）；embedding 模型不该让用户
+选（"就跟 vaspilot 一样"）。
+
+**根因（三个都是真 bug）**
+
+1. `llm._get_json` 完全不发 `Authorization` 头——`probe`/`list_models`
+   探测云端端点一律 401；而 `chat` 是发的，所以"对话能用、测试连接
+   永远红"。（实测用户 key 直连 `/models` 与 `/chat/completions` 均 200。）
+2. DeepSeek 的 `/models` 列表已改成 `deepseek-flash` / `deepseek-v4-pro`，
+   配置的 `deepseek-chat` 是服务端别名——只看列表会误判"模型不存在"。
+3. 设置页把 embedding 的**模型名**也摆给用户选（后端/key 需要选，模型
+   是后端实现细节）；选了 SiliconFlow 又余额不足（402）时，记忆层整块
+   不可用。
+
+**修复**
+
+- `llm._get_json` 支持带 key；`probe`/`list_models` 传 `_api_key(cfg)`
+  （本地占位值 `ollama` 不发送）。
+- 401/403/404 的报错带上端点自己的错误消息（区分 key 无效 / 余额不足）。
+- `probe` 在"模型不在列表"时真发一个 1-token 请求确认别名，能用判在线；
+  结果缓存 120 秒（`/api/status` 每次刷新都会探活，不能拖慢页面）。
+- 设置页保留"记忆模型"卡（后端/key/地址/允许云端），但**去掉
+  embedding 模型输入**：模型是后端实现细节，按后端自动（本地
+  `bge-m3`、云端 `BAAI/bge-m3`），跟 vaspilot 一样不需要用户选。
+- `memory.open_store`：远程后端解析失败或请求失败时自动落本地 ollama
+  `bge-m3`（失败一次即永久切换本会话）；本地也不可用才降级。
+- 检索按维度过滤：换 embedding 模型后旧向量跳过，不硬算点积。
+
+**验证**
+
+- 真机：`llm.probe` 对 DeepSeek 返回 available=True（458 ms，reason
+  含"服务端别名"）；`/models` 401 消失。
+- test_llm_messages 新增 5 项（Bearer 头、占位 key 不发、别名在线/离线、
+  401 带端点原话）；test_memory 新增 6 项（远程失败落本地、双失败降级、
+  维度不一致跳过、模型按后端自动/显式优先/云端自动）；test_webui 新增
+  1 项（应用后落盘 `model = ""` 且回显 model_auto）；全量 546 项零新增
+  失败（仅剩 test_db 3 项：本机已配 MP key）。
+- 版本四处同步 6.0.1。
 
 ## v6.0.0 — 相似材料检索：MP 一键铺算例（2026-12-03）
 

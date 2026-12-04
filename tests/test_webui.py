@@ -937,6 +937,15 @@ class TestSettings(TestWeb):
         self.assertIn("backend = \"off\"", text)
         self.assertEqual(webui.CFG.memory.backend, "off")
 
+    def test_memory_config_applies_auto_model(self):
+        """v6.0.1：网页不传 model → 落盘空串（按后端自动），回显 model_auto。"""
+        status, d = self._post("/api/memory/config", {"backend": "ollama"})
+        self.assertEqual(status, 200)
+        self.assertTrue(d["memory"]["model_auto"])
+        self.assertEqual(d["memory"]["model"], "bge-m3")
+        text = webui.config_mod.LOCAL_CONFIG_FILE.read_text(encoding="utf-8")
+        self.assertIn('model = ""', text)
+
     def test_memory_config_invalid_backend(self):
         status, d = self._post("/api/memory/config", {"backend": "pinecone"})
         self.assertEqual(status, 400)

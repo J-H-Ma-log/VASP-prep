@@ -55,6 +55,7 @@ from .config import MemoryConfig, ROOT
 __all__ = [
     "MemoryUnavailable", "EmbeddingClient", "VectorStore", "open_store",
     "resolve_endpoint", "is_remote", "index_runs", "main", "DEFAULT_BASES",
+    "DEFAULT_MODELS", "default_model",
 ]
 
 # 两个内置端点：base_url 留空时按 backend 推断
@@ -62,6 +63,18 @@ DEFAULT_BASES = {
     "ollama": "http://127.0.0.1:11434/v1",
     "siliconflow": "https://api.siliconflow.cn/v1",
 }
+
+# 每个后端的默认 embedding 模型：网页不再让用户选（跟 vaspilot 一样自动）。
+# 两边都是 bge-m3 家族、1024 维，切换后端时历史向量维度兼容。
+DEFAULT_MODELS = {
+    "ollama": "bge-m3",
+    "siliconflow": "BAAI/bge-m3",
+}
+
+
+def default_model(backend: str) -> str:
+    """后端对应的默认 embedding 模型；未知后端回落到 bge-m3。"""
+    return DEFAULT_MODELS.get((backend or "").strip().lower(), DEFAULT_MODELS["ollama"])
 
 _MAX_STORED_TEXT = 20000   # 单条入库文本上限（工具结果已被上游截到 6000，这是保险丝）
 _MAX_SCAN_ROWS = 20000     # 检索时最多扫描的行数（量级远超正常用法）
@@ -232,9 +245,13 @@ class VectorStore:
     """
 
     def __init__(self, path: Path, client: EmbeddingClient | None = None, *,
+                 fallback_client: EmbeddingClient | None = None,
                  top_k: int = 3, snippet_chars: int = 500) -> None:
         self.path = Path(path)
         self.client = client
+        # v6.0.1：远程后端余额不足/key 失效时自动落到本地 ollama——
+        # "embedding 不用用户选"，能查历史的模型永远准备着。
+        self._fallback = fallback_client
         self.top_k = max(1, int(top_k))
         self.snippet_chars = max(80, int(snippet_chars))
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -255,6 +272,23 @@ class VectorStore:
     @property
     def enabled(self) -> bool:
         return self.client is not None
+
+    def _embed(self, texts: list[str]) -> list[list[float]]:
+        """embedding 调用：首选端点失败时自动换本地 ollama 重试一次。
+
+        失败切换是"永久"的（本会话内不再打远程），避免每条记录都付一次
+        HTTP 失败延迟；换过去后维度可能不同，检索端按维度过滤。
+        """
+        if self.client is None:
+            raise MemoryUnavailable("记忆层未启用（backend=off 或端点不可用）")
+        try:
+            return self.client.embed(texts)
+        except MemoryUnavailable:
+            fb = self._fallback
+            if fb is None or fb is self.client:
+                raise
+            self.client, self._fallback = fb, None
+            return fb.embed(texts)
 
     def close(self) -> None:
         with self._lock:
@@ -301,7 +335,7 @@ class VectorStore:
         # 2) 新文本批量 embedding（失败整批降级，不半存半丢）
         if fresh:
             try:
-                vecs = self.client.embed([t for _, t in fresh])
+                vecs = self._embed([t for _, t in fresh])
             except MemoryUnavailable as exc:
                 for i, t in fresh:
                     slots[i] = {"text": t[:80], "stored": False,
@@ -335,7 +369,7 @@ class VectorStore:
         if self.client is None:
             return [], "记忆层未启用（backend=off 或端点不可用）"
         try:
-            qvec = self.client.embed([query])[0]
+            qvec = self._embed([query])[0]
         except MemoryUnavailable as exc:
             return [], str(exc)
         k = max(1, int(k or self.top_k))
@@ -355,6 +389,10 @@ class VectorStore:
             try:
                 vec = _unpack(blob)
             except (ValueError, MemoryError):
+                continue
+            if len(vec) != len(qvec):
+                # 换过 embedding 模型/维度（如 1024→1536）时旧向量不可比——
+                # 跳过而不是硬算，否则点积会静默算出垃圾分数。
                 continue
             score = _cosine(qvec, vec)
             meta = {}
@@ -442,21 +480,43 @@ def default_store_path(root: Path | None = None) -> Path:
     return base / ".memory" / "memory.sqlite3"
 
 
+def _local_client(model: str = "bge-m3", timeout: int = 30) -> EmbeddingClient:
+    return EmbeddingClient(DEFAULT_BASES["ollama"], model, timeout=timeout)
+
+
 def open_store(cfg: MemoryConfig, *, path: Path | None = None,
                use_cache: bool = True) -> VectorStore:
     """按配置打开记忆库；embedding 端点解析失败时也返回库，但 client=None
-    （所有操作优雅降级，reason 记在结果里）。"""
+    （所有操作优雅降级，reason 记在结果里）。
+
+    v6.0.1：embedding 不再要求用户选后端——配置的后端（默认本地 ollama
+    bge-m3）连不上时自动落到本地 ollama；本地也没有才真正关闭记忆层。
+    """
     p = Path(path) if path else default_store_path()
     key = str(p)
     if use_cache and key in _STORE_CACHE:
         return _STORE_CACHE[key]
-    try:
-        base, key_ = resolve_endpoint(cfg)
-        client = EmbeddingClient(base_url=base, model=cfg.model, api_key=key_,
-                                 timeout=cfg.timeout)
-    except MemoryUnavailable:
-        client = None
-    store = VectorStore(p, client, top_k=cfg.top_k)
+    backend = (cfg.backend or "").strip().lower()
+    client: EmbeddingClient | None = None
+    fallback: EmbeddingClient | None = None
+    # 模型是后端实现细节：config 留空就按后端自动选（v6.0.1 起网页不再让用户选）
+    model = (cfg.model or "").strip() or default_model(backend)
+    if backend not in ("off", "none", ""):
+        try:
+            base, key_ = resolve_endpoint(cfg)
+            client = EmbeddingClient(base_url=base, model=model, api_key=key_,
+                                     timeout=cfg.timeout)
+            if not base.rstrip("/").startswith(DEFAULT_BASES["ollama"].rstrip("/")):
+                # 远程后端 + 本地兜底：远程 401/402/断网时无缝换本地
+                fallback = _local_client(timeout=cfg.timeout)
+        except MemoryUnavailable:
+            if backend not in ("off", "none", ""):
+                # 配置的后端解析失败（缺 key/没勾确认）：直接试本地
+                try:
+                    client = _local_client(timeout=cfg.timeout)
+                except Exception:  # noqa: BLE001 - 构造失败就当不可用
+                    client = None
+    store = VectorStore(p, client, fallback_client=fallback, top_k=cfg.top_k)
     if use_cache:
         _STORE_CACHE[key] = store
     return store
@@ -614,7 +674,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "probe":
             base, key = resolve_endpoint(cfg)
-            info = EmbeddingClient(base_url=base, model=cfg.model, api_key=key,
+            model = (cfg.model or "").strip() or default_model(cfg.backend)
+            info = EmbeddingClient(base_url=base, model=model, api_key=key,
                                    timeout=cfg.timeout).probe()
             print(f"[OK] {info['base_url']} model={info['model']} "
                   f"dims={info['dims']} latency={info['latency_ms']}ms")

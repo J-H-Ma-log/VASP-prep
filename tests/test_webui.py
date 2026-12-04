@@ -990,6 +990,9 @@ class TestSettings(TestWeb):
         self.assertIn("余额不足", d["cloud_error"])
         self.assertEqual(d["model"], "bge-m3")
         self.assertTrue(any("11434" in c for c in calls))
+        # v6.1.2：余额不足要给出"充 ¥1 + 本地兜底"的可执行提示
+        self.assertIn("¥1", d["hint"])
+        self.assertIn("余额", d["hint"])
 
 
 _PP_HEAD = "  TITEL  = PAW_PBE {title} 06Sep2000\n   ENMAX  =  {enmax:.3f} eV\n"

@@ -123,6 +123,11 @@ def _http_reason(exc: urllib.error.HTTPError) -> str:
     if code in (401, 403):
         return (f"HTTP {code}：API key 无效或没填——云端端点要填真实的 key"
                 f"（本地 Ollama 不需要 key）；请检查后重试{tail}")
+    if code == 402:
+        # 硅基流动等厂商：余额 ≤ 0 时连"免费"模型也会 402；只说"请求失败"
+        # 用户会以为是 key 或地址问题，必须点破。
+        return (f"HTTP 402：云端账户余额不足（免费模型也要求余额为正）；"
+                f"充值任意金额后再试{tail}")
     if code == 404:
         return (f"HTTP {code}：地址不对——检查 base_url 是否以 /v1 结尾"
                 f"（例如 https://api.deepseek.com/v1）{tail}")

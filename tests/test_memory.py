@@ -39,6 +39,7 @@ from vasp_core.memory import (  # noqa: E402
     EmbeddingClient,
     MemoryUnavailable,
     VectorStore,
+    balance_hint,
     default_model,
     index_runs,
     is_remote,
@@ -401,6 +402,22 @@ class IndexRunsTests(Base):
 # ---------------------------------------------------------------------------
 # 5. open_store —— 配置到库的装配
 # ---------------------------------------------------------------------------
+
+class BalanceHintTests(unittest.TestCase):
+    """v6.1.2：402 余额不足要翻成"充 ¥1 + 本地兜底"的可执行提示。"""
+
+    def test_402_insufficient_balance_gets_actionable_hint(self) -> None:
+        for text in ("embedding 服务返回 HTTP 402：{...}",
+                     '{"code":30001,"message":"Sorry, your account balance is insufficient"}',
+                     "账户余额不足"):
+            hint = balance_hint(text)
+            self.assertIn("¥1", hint)
+            self.assertIn("Ollama", hint)
+
+    def test_other_errors_get_no_hint(self) -> None:
+        for text in ("HTTP 401：API key 无效", "连接被拒绝", ""):
+            self.assertEqual(balance_hint(text), "")
+
 
 class OpenStoreTests(Base):
     def test_off_backend_gives_degraded_store(self) -> None:

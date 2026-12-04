@@ -36,3 +36,6 @@ Thumbs.db
 desktop.ini
 # 本机解释器路径（由用户自己写，不进版本库）
 python_path.txt
+
+# 个人文档（只在本机看，不进版本库，否则云端仓库会有 docs 目录）
+docs/

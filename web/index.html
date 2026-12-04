@@ -2548,8 +2548,9 @@ $("btnMemTest").onclick = async () => {
       api_key: $("memApiKey").value.trim(),
       confirm_remote: $("memConfirmRemote").checked,
     })});
-    $("memStatusLine").textContent =
-      `连接成功：${d.model} 输出 ${d.dims} 维向量（${d.latency_ms} ms）`;
+    $("memStatusLine").textContent = d.fallback
+      ? `云端不可用：${d.cloud_error}；已自动改用本地 Ollama（${d.model}，${d.dims} 维，${d.latency_ms} ms）`
+      : `连接成功：${d.model} 输出 ${d.dims} 维向量（${d.latency_ms} ms）`;
   } catch (e) {
     $("memStatusLine").textContent = "测试失败：" + e.message;
   } finally {
@@ -2569,7 +2570,10 @@ $("btnMemApply").onclick = async () => {
       confirm_remote: $("memConfirmRemote").checked,
     })});
     renderMemStats(d.stats);
-    $("memStatusLine").textContent = "已应用（写入 local.toml，重启仍生效）；历史算例页与智能体检索已切换到新端点。";
+    const eff = d.effective || {};
+    $("memStatusLine").textContent = eff.enabled
+      ? `已应用（写入 local.toml，重启仍生效）；记忆层实际使用 ${eff.model}。`
+      : "已应用（写入 local.toml，重启仍生效）；但记忆层当前不可用：后端连不上——启动 Ollama，或检查云端余额后再试。";
     refreshStatus();
     if (typeof histRefresh === "function") histRefresh();
   } catch (e) {

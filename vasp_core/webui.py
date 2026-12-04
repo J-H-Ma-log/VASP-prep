@@ -301,7 +301,7 @@ def integrity_level() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "vasp-prep/6.0.1"
+    server_version = "vasp-prep/6.0.2"
 
     # ---- 小工具 ----
     def _send(self, code: int, body: bytes, ctype: str) -> None:
@@ -844,12 +844,29 @@ class Handler(BaseHTTPRequestHandler):
                     confirm_remote=bool(mm.get("confirm_remote", CFG.memory.confirm_remote)),
                     timeout=10,
                 )
+                # 配置错误（没勾确认/没 key/后端关着）如实报错，不拿本地兜底
+                # 掩盖——这是"你配错了"，不是"服务暂时不可用"。
                 try:
                     base, key = memory_mod.resolve_endpoint(probe_cfg)
+                except memory_mod.MemoryUnavailable as exc:
+                    raise PrepError(str(exc)) from exc
+                try:
                     info = memory_mod.EmbeddingClient(base, probe_cfg.model,
                                                       api_key=key,
                                                       timeout=probe_cfg.timeout).probe()
                 except memory_mod.MemoryUnavailable as exc:
+                    # 运行时失败（402 余额不足/401/断网）时立刻测本地：记忆层
+                    # 请求时本来就会自动回落，测试必须反映真实可用性。
+                    if probe_backend != "ollama":
+                        try:
+                            linfo = memory_mod.EmbeddingClient(
+                                memory_mod.DEFAULT_BASES["ollama"],
+                                memory_mod.DEFAULT_MODELS["ollama"],
+                                timeout=probe_cfg.timeout).probe()
+                        except memory_mod.MemoryUnavailable as lexc:
+                            raise PrepError(f"{exc}；本地 Ollama 也不可用（{lexc}）") from exc
+                        return self._json(200, {"ok": True, "fallback": True,
+                                                "cloud_error": str(exc), **linfo})
                     raise PrepError(str(exc)) from exc
                 return self._json(200, {"ok": True, **info})
             if path == "/api/memory/config":
@@ -888,9 +905,15 @@ class Handler(BaseHTTPRequestHandler):
                 # use_cache=False：open_store 的 _STORE_CACHE 按路径缓存、不看
                 # 配置——不关缓存会拿回旧端点的库，"切到 off 仍然 enabled"。
                 _MEMORY_STORE = memory_mod.open_store(CFG.memory, use_cache=False)
+                store = _MEMORY_STORE
+                effective = {
+                    "enabled": bool(store.enabled),
+                    "model": (store.client.model if store.client else None),
+                }
                 return self._json(200, {"ok": True,
                                         "memory": _memory_public(),
-                                        "stats": _memory_store().stats()})
+                                        "effective": effective,
+                                        "stats": store.stats()})
             if path == "/api/pp/write":
                 # 赝势匹配 → 拼写 POTCAR（写盘动作）：与 /api/write 同一安全模式，
                 # 必须 confirm=true；绝不覆盖已有 POTCAR（overwrite 显式给才覆盖）。

@@ -48,6 +48,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .agent import AgentError, TraceWriter, run_agent
+from .automemory import recall as recall_memory
 from .config import Config, ROOT
 from .errors import FileConflict, InputError, PrepError, StructureError
 from .llm import probe as llm_probe
@@ -224,6 +225,31 @@ def _seed_from_events(session: AgentSession) -> str:
     return "\n".join(lines[:60])
 
 
+def _auto_memory_seed(memory, task: str, cfg: Config) -> tuple[str, str]:
+    """自动记忆（v6.1.0）：会话开始前找出相关历史，返回 (注入块, 提示语)。
+
+    对标 VASPilot/CrewAI 的 memory=True —— 框架自动检索并注入，模型不用
+    调任何工具。召回失败只静默（返回空），绝不影响会话本身。
+    """
+    if not getattr(cfg.agent, "auto_memory", True):
+        return "", ""
+    try:
+        rec = recall_memory(
+            memory, task,
+            top_k=cfg.agent.auto_memory_top_k,
+            limit_chars=cfg.agent.auto_memory_chars,
+            use_semantic=bool(memory is not None and memory.enabled))
+    except Exception:  # noqa: BLE001 - 记忆召回不能拖垮会话
+        return "", ""
+    if not rec.get("text"):
+        return "", ""
+    kw = "、".join(rec.get("keywords") or [])[:60]
+    hint = f"已自动注入 {len(rec.get('hits') or [])} 条相关历史记忆"
+    if kw:
+        hint += f"（关键词：{kw}）"
+    return rec["text"], hint
+
+
 def start(source: str, task: str, cfg: Config, *, max_turns: int = 16) -> dict:
     """开启一次智能体会话；同一时刻只允许一个，正在运行时拒绝。"""
     global _SESSION
@@ -256,11 +282,16 @@ def start(source: str, task: str, cfg: Config, *, max_turns: int = 16) -> dict:
                "memory": memory,
                "meta": {"task": task, "model": model,
                         "finished_at": ""}}   # 结束时由线程回填
+        seed, mem_hint = _auto_memory_seed(memory, task, cfg)
+        if mem_hint:
+            session.push({"event": "notice", "level": "info",
+                          "message": mem_hint})
         thread = threading.Thread(
             target=_run_loop,
             kwargs=dict(session=session, base_url=cfg.llm.base_url,
                         api_key=cfg.llm.api_key or None, model=model, ctx=ctx,
                         max_turns=max_turns, memory=memory,
+                        seed_summary=seed or None,
                         context_chars=cfg.agent.context_chars,
                         keep_recent=cfg.agent.keep_recent),
             name=f"agent-{session_id}", daemon=True)
@@ -369,12 +400,18 @@ def resume(session_id: str, instruction: str, cfg: Config) -> dict:
                "memory": memory,
                "meta": {"task": session.task, "model": session.model,
                         "finished_at": ""}}
+        seed = _seed_from_events(session)
+        mem_text, mem_hint = _auto_memory_seed(memory, task, cfg)
+        if mem_text:
+            seed = f"{seed}\n\n{mem_text}"
+            session.push({"event": "notice", "level": "info",
+                          "message": mem_hint})
         thread = threading.Thread(
             target=_run_loop,
             kwargs=dict(session=session, base_url=cfg.llm.base_url,
                         api_key=cfg.llm.api_key or None, model=session.model,
                         ctx=ctx, max_turns=16, task=task,
-                        seed_summary=_seed_from_events(session), memory=memory,
+                        seed_summary=seed, memory=memory,
                         context_chars=cfg.agent.context_chars,
                         keep_recent=cfg.agent.keep_recent),
             name=f"agent-{session.id}-resume", daemon=True)

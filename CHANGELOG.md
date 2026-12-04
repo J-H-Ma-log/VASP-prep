@@ -1,8 +1,60 @@
-# 版本历史（v1 → v6.0.2）
+# 版本历史（v1 → v6.1.0）
 
 > v2 / v3 当时没有单独存档，代码是连续演进的，**无法还原成独立快照**；
 > 这里按功能阶段如实记录"每一版做了什么、为什么改、怎么验证"。
 > Git 里只有当前代码的提交与 `v4.0.0` 标签；往后每改一次就多一个提交。
+
+## v6.1.0 — 自动注入记忆（对标 VASPilot 的 CrewAI memory）（2026-12-04）
+
+**背景**：v6.0.x 的记忆只有 `search_history` 工具，要模型**主动**去查；
+4B 级本地模型几乎从不调用，体感就是"没有记忆"。VASPilot 用的是 CrewAI
+`memory=True`：每个任务开始前框架自动检索短期/实体/长期记忆并注入
+prompt，模型不需要做任何事。
+
+**新增**
+
+- `vasp_core/automemory.py`：**关键词召回**（不依赖 embedding，纯标准库）。
+  - 提取材料式（MoS2、BN、In2Se3）、算法名（optPBE/optB88/optB86b/
+    rev-vdW-DF2/vdW-DF2/rVV10/SCAN/D3/D4/TS/MBD）、参数（IVDW=11、
+    ENCUT=500…）、操作词（扩胞/旋转/平移/真空/赝势/迭代…）、历史路径
+    （runs/xxx、batches/xxx）。
+  - 打分按类目加权（材料 3.0、参数/算法/路径 2.0、操作 1.0），加 30 天内
+    时近加成；命中不够时退化为"最近 2 条"提示，而不是给空。
+  - 输出受 `top_k`（默认 3）与 `limit_chars`（默认 800）约束。
+- 可选**语义补充**：embedding 可用时在关键词结果之后补充相似度 ≥0.35 的
+  条目；不可用就静默跳过——关键词路径永远保底。
+- **文本永不丢**：`VectorStore.remember_many` 在 embedding 不可用（未启用/
+  端点失败）时仍把文字入库（向量为空）。之前是整批丢，导致"embedding 一
+  坏，历史全没"。
+- 智能体启动/续接时自动召回：
+  - `agent_service.start()` 与 `resume()` 生成注入文本，作为首条 user 消息
+    （`seed_summary`），并推一条 notice："已自动注入 N 条相关历史记忆"。
+  - `run_agent` 压缩历史时把注入块放进 `carry` 一起保留，不会被压掉。
+  - 全程失败静默——记忆层坏了绝不让任务失败。
+- 配置：`[agent]` 新增 `auto_memory`（默认 true）、`auto_memory_top_k`（3）、
+  `auto_memory_chars`（800）。
+
+**修改**
+
+- `memory.py` 增加 `recent_texts()`（关键词召回的数据源）；`remember_many`
+  的单条结果新增 `embedded` 字段，语义从"整批成功/失败"改为"文本必存，
+  向量可选"。
+- `agent.py` 的 `_compact_messages(..., carry=...)` 支持保留注入块。
+
+**测试**
+
+- 新增 `tests/test_automemory.py`（24 项）：关键词提取、打分排序、预算截断、
+  语义补充、最近兜底、store 关闭/空库文案、`remember_many` 降级语义。
+- test_memory 相应断言改为"文本入库但无向量"；test_agent_session 新增
+  "自动记忆注入后压缩仍保留"。
+- 全量 571 项，仅剩 test_db 3 项基线失败（本机已配 MP key），零新增。
+
+**验证**
+
+- 用真实历史任务造库（MoS2 扩胞+旋转、BN 真空、In2Se3 算法对比），检索
+  "再做一次 MoS2 的扩胞和旋转，这次用 IVDW=2" → 只命中 MoS2 那条；无关
+  请求退化为最近记录；`backend=off` 时返回空且提示"记忆层关闭"。
+- 版本四处同步 6.1.0。
 
 ## v6.0.2 — 记忆层"实际可用性"如实上报（2026-12-04）
 

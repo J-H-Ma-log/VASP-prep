@@ -196,17 +196,26 @@ class VectorStoreTests(Base):
         self.assertEqual(again["id"], first["id"])
 
     def test_batch_failure_marks_all_items(self) -> None:
+        """v6.1.0：embedding 失败时文本照样入库（关键词召回保底），只是没有向量。"""
         store = VectorStore(self.tmp / "mem2.sqlite3", FakeEmbedClient(fail=True))
         rep = store.remember_many(["a", "b", "c"], kind="tool_result")
-        self.assertEqual(rep["stored_count"], 0)
-        self.assertTrue(all(it["reason"].startswith("embed-failed") for it in rep["items"]))
-        self.assertEqual(store.stats()["total"], 0)   # 不半存半丢
+        self.assertEqual(rep["stored_count"], 3)
+        for it in rep["items"]:
+            self.assertTrue(it["stored"])
+            self.assertFalse(it["embedded"])
+            self.assertTrue(it["reason"].startswith("embed-failed"))
+        st = store.stats()
+        self.assertEqual(st["total"], 3)
+        self.assertEqual(st["vectors"], 0)
+        hits, _ = store.search("a")   # 无向量行不参与语义检索
+        self.assertEqual(hits, [])
 
     def test_disabled_store_degrades(self) -> None:
         store = VectorStore(self.tmp / "mem3.sqlite3", None)
         r = store.remember("随便什么")
-        self.assertFalse(r["stored"])
-        self.assertIn("未启用", r["reason"])
+        self.assertTrue(r["stored"])          # 文本仍保存
+        self.assertFalse(r["embedded"])
+        self.assertIn("text-only", r["reason"])
         hits, reason = store.search("查询")
         self.assertEqual(hits, [])
         self.assertIn("未启用", reason)
@@ -226,12 +235,15 @@ class VectorStoreTests(Base):
         self.assertEqual(primary.calls, 1)
 
     def test_fallback_failure_marks_embed_failed(self) -> None:
+        """两级 embedding 都失败：文本仍入库，标记 embed-failed、无向量。"""
         store = VectorStore(self.tmp / "fb2.sqlite3",
                             FakeEmbedClient(fail=True),
                             fallback_client=FakeEmbedClient(fail=True))
         rep = store.remember_many(["a"], kind="note")
-        self.assertEqual(rep["stored_count"], 0)
+        self.assertEqual(rep["stored_count"], 1)
+        self.assertFalse(rep["items"][0]["embedded"])
         self.assertIn("embed-failed", rep["items"][0]["reason"])
+        self.assertEqual(store.stats()["vectors"], 0)
 
     def test_search_skips_dimension_mismatch(self) -> None:
         """换 embedding 模型后旧向量维度不同——跳过而不是算垃圾分数。"""
@@ -355,7 +367,9 @@ class IndexRunsTests(Base):
                          limit=10, path=self.tmp / "idx.sqlite3")
         self.assertEqual(rep["scanned"], 2)
         self.assertEqual(rep["skipped_total"], 0)
-        self.assertEqual(rep["stored"], 0)
+        # v6.1.0：embedding 失败也存文本（关键词召回保底），所以 stored == 2
+        self.assertEqual(rep["stored"], 2)
+        self.assertEqual(rep["embedded"], 0)
         self.assertTrue(rep["items"])
         # 重放 _case_text 的摘要（与 index_runs 入库段同一条路径）
         from vasp_core.memory import _case_text

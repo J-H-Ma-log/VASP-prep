@@ -172,6 +172,11 @@ class AgentConfig:
 
     context_chars: int = 8000   # 每轮请求的上下文预算（字符），超过就压缩历史
     keep_recent: int = 6        # 压缩时原样保留最近几个 assistant 轮（含其工具结果）
+    # 自动记忆（v6.1.0）：会话开始前把相关历史自动注入 prompt（对标 VASPilot
+    # 的 CrewAI memory=True）。关键词召回不依赖 embedding；语义补充可选。
+    auto_memory: bool = True
+    auto_memory_top_k: int = 3      # 最多注入几条历史
+    auto_memory_chars: int = 800    # 注入块的总字符上限
 
 
 @dataclass
@@ -324,6 +329,12 @@ def _apply_data(cfg: Config, data: dict) -> None:
     ag = data.get("agent", {})
     cfg.agent.context_chars = int(ag.get("context_chars", cfg.agent.context_chars))
     cfg.agent.keep_recent = int(ag.get("keep_recent", cfg.agent.keep_recent))
+    if "auto_memory" in ag:
+        cfg.agent.auto_memory = bool(ag.get("auto_memory"))
+    cfg.agent.auto_memory_top_k = int(ag.get("auto_memory_top_k",
+                                            cfg.agent.auto_memory_top_k))
+    cfg.agent.auto_memory_chars = int(ag.get("auto_memory_chars",
+                                            cfg.agent.auto_memory_chars))
 
     mm = data.get("memory", {})
     cfg.memory.backend = str(mm.get("backend", cfg.memory.backend)).lower()
@@ -656,7 +667,10 @@ def as_dict(cfg: Config) -> dict:
         "potcar": {"pp_dir": cfg.potcar.pp_dir},
         "algorithms": {"package_dir": cfg.algorithms.package_dir},
         "agent": {"context_chars": cfg.agent.context_chars,
-                  "keep_recent": cfg.agent.keep_recent},
+                  "keep_recent": cfg.agent.keep_recent,
+                  "auto_memory": cfg.agent.auto_memory,
+                  "auto_memory_top_k": cfg.agent.auto_memory_top_k,
+                  "auto_memory_chars": cfg.agent.auto_memory_chars},
         # 记忆层同样永不输出 api_key；远程端点是否已确认也如实上报
         "memory": {"backend": cfg.memory.backend, "model": cfg.memory.model,
                    "base_url": cfg.memory.base_url,

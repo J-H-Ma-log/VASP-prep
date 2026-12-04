@@ -321,11 +321,15 @@ def _turn_boundary(messages: list[dict], keep_recent: int) -> int | None:
 
 
 def _compact_messages(messages: list[dict], *, task: str, keep_recent: int,
-                      memory: Any, session_id: str) -> tuple[list[dict], int, list[str]]:
+                      memory: Any, session_id: str,
+                      carry: str | None = None) -> tuple[list[dict], int, list[str]]:
     """把预算外的旧历史压成一条"任务重述+历史摘要"消息，返回 (新消息表, 丢弃条数, 摘要行)。
 
     丢掉的工具结果全文先 remember 进记忆库（失败只降级，绝不抛）——
     窗口里有界的是摘要，无限的是外存；模型需要时用 search_history 找回。
+
+    carry：压缩后仍要保留的注入块（v6.1.0 自动记忆/续会话语义）——它不在
+    最近 keep_recent 轮里，不显式带回就被一起压掉了。
     """
     start = _turn_boundary(messages, keep_recent)
     if start is None:
@@ -373,7 +377,10 @@ def _compact_messages(messages: list[dict], *, task: str, keep_recent: int,
                f"{mem_note}：\n" + "\n".join(lines[:40]))
     if len(lines) > 40:
         summary += f"\n…（共 {len(lines)} 条，只显示前 40 条）"
-    new_messages = [messages[0], {"role": "user", "content": summary}] + messages[start:]
+    new_messages = [messages[0], {"role": "user", "content": summary}]
+    if carry:
+        new_messages.append({"role": "user", "content": carry})
+    new_messages += messages[start:]
     return new_messages, start - 1, lines
 
 
@@ -536,7 +543,7 @@ def run_agent(*, base_url: str, api_key: str | None, model: str, task: str,
         if _ctx_chars(messages) > context_chars:
             messages, dropped, _lines = _compact_messages(
                 messages, task=task, keep_recent=keep_recent,
-                memory=memory, session_id=session_id)
+                memory=memory, session_id=session_id, carry=seed_summary)
             if dropped:
                 note = (f"上下文超过预算 {context_chars} 字符：已把 {dropped} 条"
                         "更早的历史压缩成摘要，最近几轮原样保留")

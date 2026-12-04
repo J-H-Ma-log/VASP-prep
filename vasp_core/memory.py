@@ -310,15 +310,12 @@ class VectorStore:
         """批量存（一次 embedding 请求）；逐条返回 {"stored": bool, ...}。
 
         装配规则：每个输入位置必然得到一条结果——查重命中 → duplicate 占位；
-        新文本 → embedding 后入库；embedding 失败 → 整批标 embed-failed
-        （不半存半丢，状态最可解释）。
-        """
-        if self.client is None:
-            items = [{"text": t[:80], "stored": False,
-                      "reason": "记忆层未启用（backend=off 或端点不可用）"}
-                     for t in texts]
-            return {"kind": kind, "stored_count": 0, "items": items}
+        新文本 → embedding 后入库。
 
+        v6.1.0 起：**文本永不丢**。embedding 不可用（client=None 或端点失败）
+        时仍然把文字存进库（vec 为空），关键词召回照样能命中；语义检索会
+        跳过这些无向量行。这样"embedding 无效就不用"也能保住记忆效果。
+        """
         # 1) 哈希查重（同文本只存一份：模型复读同一文件很常见）
         with self._lock:
             dup: dict[int, dict] = {}
@@ -332,29 +329,36 @@ class VectorStore:
         fresh = [(i, t) for i, t in enumerate(texts) if i not in dup]
         slots: dict[int, dict] = dict(dup)
 
-        # 2) 新文本批量 embedding（失败整批降级，不半存半丢）
+        # 2) 新文本批量 embedding（失败也照样存文本，只是没有向量）
         if fresh:
-            try:
-                vecs = self._embed([t for _, t in fresh])
-            except MemoryUnavailable as exc:
-                for i, t in fresh:
-                    slots[i] = {"text": t[:80], "stored": False,
-                                "reason": f"embed-failed: {exc}"}
+            vecs: list[list[float]] | None = None
+            embed_note = ""
+            if self.client is not None:
+                try:
+                    vecs = self._embed([t for _, t in fresh])
+                except MemoryUnavailable as exc:
+                    embed_note = f"embed-failed: {exc}"
             else:
-                ts = datetime.now().isoformat(timespec="seconds")
-                meta_json = json.dumps(meta or {}, ensure_ascii=False)
-                with self._lock:
-                    for (i, t), vec in zip(fresh, vecs):
-                        stored = t[:_MAX_STORED_TEXT]
-                        cur = self._db.execute(
-                            "INSERT INTO docs(kind, session, ts, text, text_hash,"
-                            " meta_json, vec) VALUES (?,?,?,?,?,?,?)",
-                            (kind, session, ts, stored, _text_hash(stored),
-                             meta_json, _pack(vec)))
-                        slots[i] = {"text": t[:80], "stored": True,
-                                    "id": cur.lastrowid, "dims": len(vec)}
-                with self._lock:
-                    self._db.commit()
+                embed_note = "text-only: 记忆层未启用（backend=off 或端点不可用）"
+            ts = datetime.now().isoformat(timespec="seconds")
+            meta_json = json.dumps(meta or {}, ensure_ascii=False)
+            with self._lock:
+                for n, (i, t) in enumerate(fresh):
+                    stored = t[:_MAX_STORED_TEXT]
+                    vec = vecs[n] if vecs is not None else []
+                    cur = self._db.execute(
+                        "INSERT INTO docs(kind, session, ts, text, text_hash,"
+                        " meta_json, vec) VALUES (?,?,?,?,?,?,?)",
+                        (kind, session, ts, stored, _text_hash(stored),
+                         meta_json, _pack(vec) if vec else b""))
+                    item = {"text": t[:80], "stored": True,
+                            "id": cur.lastrowid, "dims": len(vec)}
+                    if embed_note:
+                        item["embedded"] = False
+                        item["reason"] = embed_note
+                    slots[i] = item
+            with self._lock:
+                self._db.commit()
 
         items = [slots[i] for i in range(len(texts))]
         return {"kind": kind,
@@ -444,12 +448,46 @@ class VectorStore:
                         "text": head})
         return out, None
 
+    def recent_texts(self, *, kinds: list[str] | None = None,
+                     limit: int = 200) -> list[dict]:
+        """最近记录（全文，不依赖 embedding）。
+
+        自动记忆（v6.1.0）用：即使 embedding 端点不可用，只要记忆库里
+        有文字记录，就能做关键词召回。与 list_recent 的差别：后者要求
+        client 在线、返回的是截断摘要。
+        """
+        limit = max(1, min(int(limit), 500))
+        with self._lock:
+            if kinds:
+                marks = ",".join("?" for _ in kinds)
+                rows = self._db.execute(
+                    f"SELECT id, kind, session, ts, text, meta_json FROM docs "
+                    f"WHERE kind IN ({marks}) ORDER BY ts DESC, id DESC "
+                    f"LIMIT {limit}", list(kinds)).fetchall()
+            else:
+                rows = self._db.execute(
+                    f"SELECT id, kind, session, ts, text, meta_json FROM docs "
+                    f"ORDER BY ts DESC, id DESC LIMIT {limit}").fetchall()
+        out: list[dict] = []
+        for rid, kind, session, ts, text, meta_json in rows:
+            meta = {}
+            try:
+                meta = json.loads(meta_json or "{}")
+            except ValueError:
+                pass
+            out.append({"id": rid, "kind": kind, "session": session,
+                        "ts": ts, "meta": meta, "text": text})
+        return out
+
     def stats(self) -> dict:
         with self._lock:
             total = self._db.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+            vectors = self._db.execute(
+                "SELECT COUNT(*) FROM docs WHERE length(vec) > 0").fetchone()[0]
             by_kind = dict(self._db.execute(
                 "SELECT kind, COUNT(*) FROM docs GROUP BY kind").fetchall())
-        return {"path": str(self.path), "total": total, "by_kind": by_kind,
+        return {"path": str(self.path), "total": total, "vectors": vectors,
+                "by_kind": by_kind,
                 "enabled": self.enabled, "model": self.client.model if self.client else None}
 
     def clear(self, kinds: list[str] | None = None) -> int:
@@ -634,6 +672,7 @@ def index_runs(cfg: MemoryConfig, *, roots: list[Path] | None = None,
                 stored += 1
             items.append(r)
     return {"scanned": len(texts), "stored": stored,
+            "embedded": sum(1 for it in items if it.get("embedded")),
             "skipped": skipped[:20], "skipped_total": len(skipped),
             "stats": store.stats(), "enabled": store.enabled, "items": items[:50]}
 

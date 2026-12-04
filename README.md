@@ -564,7 +564,7 @@ key 只用于请求头，不会写进 `SOURCE.json`。
   author  = {Ma, Junhao},
   title   = {vasp-prep: 自然语言驱动的 VASP 前处理工具},
   year    = {2026},
-  version = {6.0.2},
+  version = {6.1.0},
   url     = {https://github.com/J-H-Ma-log/vasp-prep},
   note    = {MIT License}
 }
@@ -911,3 +911,25 @@ BN-input 的完整自动化。详见本机文档 `docs/智能体.md` §3。
   4. 每个输出根目录自动生成 **ITERATIONS.md 迭代总表**（哪个算法迭代
      几轮、哪轮要 `cp CONTCAR POSCAR` 再算），单算例另有 ITERATION.md；
   5. 把算例目录树拷上超算提交即可。
+
+## 26. 自动记忆注入（v6.1.0，对标 VASPilot 的 CrewAI memory）
+
+之前记忆只有 `search_history` 工具，需要模型**主动**去查——小模型几乎不
+会调，体感"没有记忆"。v6.1.0 改成 **vaspilot 式**：智能体每次启动/续接时，
+程序自动从记忆库召回相关内容，作为第一条消息注入 prompt；模型不需要做
+任何事。
+
+- **召回靠关键词，不依赖 embedding**：材料式（MoS2/BN/In2Se3）、算法名
+  （optPBE/optB86b/vdW-DF2/rVV10/SCAN/D3/D4/TS/MBD）、参数（IVDW=11、
+  ENCUT=500…）、操作词（扩胞/旋转/真空/赝势/迭代…）、历史路径
+  （runs/…、batches/…）；按类目加权 + 30 天内时近加成。
+- **embedding 只做补充**：可用时追加相似度 ≥0.35 的条目，不可用静默跳过。
+  关键：`remember_many` 现在**文本永不丢**——embedding 坏了，文字照样入库，
+  关键词召回不受影响（所以"embedding 无效可以不用弄"也成立）。
+- **注入内容**：`【记忆】以下是记忆库里与你当前任务可能相关的历史…只作
+  参考`，最多 `top_k` 条（默认 3）、`auto_memory_chars` 字符（默认 800）。
+  同时推一条 notice："已自动注入 N 条相关历史记忆（关键词：…）"。
+- **压缩不丢注入块**：上下文预算压缩历史时，注入块随 `carry` 保留。
+- **开关**：`[agent] auto_memory = true/false`、`top_k`、`auto_memory_chars`。
+- **失败静默**：记忆库打不开、召回异常都不影响任务本身。
+

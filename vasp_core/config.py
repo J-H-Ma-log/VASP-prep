@@ -191,7 +191,9 @@ class MemoryConfig:
     """
 
     backend: str = "ollama"
-    model: str = "bge-m3"
+    # 空 = 按后端自动（ollama → bge-m3，siliconflow → BAAI/bge-m3）。
+    # 网页不再让用户选模型：embedding 模型是后端实现细节，跟 vaspilot 一样自动。
+    model: str = ""
     base_url: str = ""            # 空 = 按 backend 推断默认端点
     api_key_env: str = "SILICONFLOW_API_KEY"
     api_key: str = ""             # 运行时注入：env > local.toml > 主 toml
@@ -608,8 +610,9 @@ def save_local_memory_config(backend: str | None = None, model: str | None = Non
         updates["backend"] = backend
     if model is not None:
         model = model.strip()
-        if not model or len(model) > 128 or any(c.isspace() for c in model):
-            raise ValueError("模型名不能为空，且不能含空白字符（长度 1-128）")
+        # 空串 = 自动（按后端选默认模型）；非空才做严格校验
+        if model and (len(model) > 128 or any(c.isspace() for c in model)):
+            raise ValueError("模型名不能含空白字符（长度 1-128）；留空 = 按后端自动")
         updates["model"] = model
     if base_url is not None:
         base_url = base_url.strip().rstrip("/")

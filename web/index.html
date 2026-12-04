@@ -787,10 +787,6 @@
         </select>
       </div>
       <div>
-        <label>embedding 模型</label>
-        <input id="memModel" type="text" placeholder="bge-m3（两边同为 1024 维）">
-      </div>
-      <div>
         <label>API key（云端必填；本地留空）</label>
         <input id="memApiKey" type="password" placeholder="不回显">
       </div>
@@ -813,9 +809,11 @@
     </div>
 
     <div class="hint">这是"双模型并行"里专职查历史的那个：与对话模型互相独立，
-    换对话模型不影响记忆库。云端 embedding 会把<em>文本摘要</em>（不是结构文件）
-    发给服务商，所以远程端点必须勾选"允许云端"。切换后历史算例页与智能体的
-    search_history 立即用新端点。</div>
+    换对话模型不影响记忆库。<strong>embedding 模型由后端自动决定</strong>
+    （本地 ollama 用 bge-m3，云端用 BAAI/bge-m3），不需要你选。云端 embedding
+    会把<em>文本摘要</em>（不是结构文件）发给服务商，所以远程端点必须勾选
+    "允许云端"。切换后历史算例页与智能体的 search_history 立即用新端点，
+    云端失败时自动退回本地 ollama。</div>
 
     <div class="meta" id="memStatsLine"></div>
     <div class="meta" id="memStatusLine"></div>
@@ -2458,7 +2456,6 @@ async function settingsLoad() {
     const m = await api("/api/memory/config");
     const mem = m.memory || {};
     $("memBackend").value = mem.backend || "ollama";
-    $("memModel").value = mem.model || "";
     $("memBaseUrl").value = mem.base_url || "";
     $("memConfirmRemote").checked = !!mem.confirm_remote;
     renderMemStats(m.stats);
@@ -2469,6 +2466,13 @@ async function settingsLoad() {
 }
 
 $("llmEndpoint").onchange = endpointPrefill;
+
+$("memBackend").onchange = () => {
+  const b = $("memBackend").value;
+  $("memBaseUrl").placeholder = b === "siliconflow"
+    ? "https://api.siliconflow.cn/v1（留空 = 自动）"
+    : "http://127.0.0.1:11434/v1（留空 = 自动）";
+};
 
 $("btnLlmTest").onclick = async () => {
   const btn = $("btnLlmTest");
@@ -2540,7 +2544,6 @@ $("btnMemTest").onclick = async () => {
   try {
     const d = await api("/api/memory/test", {method: "POST", body: JSON.stringify({
       backend: $("memBackend").value,
-      model: $("memModel").value.trim(),
       base_url: $("memBaseUrl").value.trim(),
       api_key: $("memApiKey").value.trim(),
       confirm_remote: $("memConfirmRemote").checked,
@@ -2561,7 +2564,6 @@ $("btnMemApply").onclick = async () => {
   try {
     const d = await api("/api/memory/config", {method: "POST", body: JSON.stringify({
       backend: $("memBackend").value,
-      model: $("memModel").value.trim(),
       base_url: $("memBaseUrl").value.trim(),
       api_key: $("memApiKey").value.trim(),
       confirm_remote: $("memConfirmRemote").checked,

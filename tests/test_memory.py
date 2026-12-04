@@ -39,6 +39,7 @@ from vasp_core.memory import (  # noqa: E402
     EmbeddingClient,
     MemoryUnavailable,
     VectorStore,
+    default_model,
     index_runs,
     is_remote,
     open_store,
@@ -210,6 +211,43 @@ class VectorStoreTests(Base):
         self.assertEqual(hits, [])
         self.assertIn("未启用", reason)
 
+    def test_remote_failure_falls_back_to_local(self) -> None:
+        """v6.0.1：远程 embedding 402/401 时自动换本地，不要求用户选。"""
+        primary = FakeEmbedClient(fail=True)
+        local = FakeEmbedClient()
+        store = VectorStore(self.tmp / "fb.sqlite3", primary,
+                            fallback_client=local)
+        r = store.remember("MoS2 双层 60 度旋转")
+        self.assertTrue(r["stored"], r)
+        self.assertIs(store.client, local)      # 永久切到本地
+        hits, _ = store.search("MoS2 旋转")
+        self.assertTrue(hits)
+        # 切过去后不再打远程
+        self.assertEqual(primary.calls, 1)
+
+    def test_fallback_failure_marks_embed_failed(self) -> None:
+        store = VectorStore(self.tmp / "fb2.sqlite3",
+                            FakeEmbedClient(fail=True),
+                            fallback_client=FakeEmbedClient(fail=True))
+        rep = store.remember_many(["a"], kind="note")
+        self.assertEqual(rep["stored_count"], 0)
+        self.assertIn("embed-failed", rep["items"][0]["reason"])
+
+    def test_search_skips_dimension_mismatch(self) -> None:
+        """换 embedding 模型后旧向量维度不同——跳过而不是算垃圾分数。"""
+        self.store.remember("1024 维时代的记录")
+        # 直接塞一条 4 维向量模拟旧模型
+        with self.store._lock:
+            self.store._db.execute(
+                "INSERT INTO docs(kind, session, ts, text, text_hash,"
+                " meta_json, vec) VALUES (?,?,?,?,?,?,?)",
+                ("note", "", "2026-01-01T00:00:00", "四维", "hash-4d", "{}",
+                 memory_mod._pack([1.0, 0.0, 0.0, 0.0])))
+            self.store._db.commit()
+        hits, reason = self.store.search("记录")
+        self.assertIsNone(reason)
+        self.assertNotIn("四维", [h["text"] for h in hits])
+
     def test_kinds_filter(self) -> None:
         self.store.remember("算例文本", kind="case")
         self.store.remember("工具结果文本", kind="tool_result")
@@ -364,6 +402,29 @@ class OpenStoreTests(Base):
                            path=self.tmp / "m2.sqlite3", use_cache=False)
         self.assertTrue(store.enabled)
         self.assertEqual(store.client.model, "bge-m3")
+
+    def test_auto_model_per_backend(self) -> None:
+        """v6.0.1：模型留空 = 按后端自动（网页不再让用户选模型）。"""
+        self.assertEqual(default_model("ollama"), "bge-m3")
+        self.assertEqual(default_model("siliconflow"), "BAAI/bge-m3")
+        self.assertEqual(default_model("unknown"), "bge-m3")
+        store = open_store(_cfg(backend="ollama", model=""),
+                           path=self.tmp / "m3.sqlite3", use_cache=False)
+        self.assertEqual(store.client.model, "bge-m3")
+
+    def test_explicit_model_still_wins(self) -> None:
+        store = open_store(_cfg(backend="ollama", model="custom-embed"),
+                           path=self.tmp / "m4.sqlite3", use_cache=False)
+        self.assertEqual(store.client.model, "custom-embed")
+
+    def test_remote_backend_auto_model(self) -> None:
+        store = open_store(_cfg(backend="siliconflow", model="",
+                                confirm_remote=True, api_key="sk-x",
+                                base_url="http://127.0.0.1:1/v1"),
+                           path=self.tmp / "m5.sqlite3", use_cache=False)
+        # base_url 是回环 → 不算远程；这里主要断言模型自动取值不炸
+        self.assertIsNotNone(store.client)
+        self.assertEqual(store.client.model, "BAAI/bge-m3")
 
 
 # ---------------------------------------------------------------------------

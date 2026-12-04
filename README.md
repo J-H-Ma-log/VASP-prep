@@ -564,7 +564,7 @@ key 只用于请求头，不会写进 `SOURCE.json`。
   author  = {Ma, Junhao},
   title   = {vasp-prep: 自然语言驱动的 VASP 前处理工具},
   year    = {2026},
-  version = {6.0.0},
+  version = {6.0.1},
   url     = {https://github.com/J-H-Ma-log/vasp-prep},
   note    = {MIT License}
 }
@@ -748,9 +748,11 @@ notice，工具结果的截断阈值不变（6000 字符）。
 
 - 端点：默认本地 Ollama（`http://127.0.0.1:11434/v1`，模型 `bge-m3`）；
   也可配 SiliconFlow 等远程端点——**远程必须显式 `[memory].confirm_remote=true`
-  并配 API key**（文本会出网，宁可多拦一道）。
+  并配 API key**（文本会出网，宁可多拦一道）。v6.0.1 起不需要在网页上
+  选：配置的端点失败会自动落到本地 ollama，本地也不可用才降级。
 - 存储：纯标准库 sqlite3（`.memory/memory.sqlite3`），向量余弦检索，
-  文本哈希去重；embedding 失败只降级不报错（智能体照常工作）。
+  文本哈希去重；embedding 失败只降级不报错（智能体照常工作）。换过
+  embedding 模型（维度不同）的旧向量在检索时自动跳过，不会算出垃圾分数。
 - 智能体接入：压缩时丢掉的全文自动入库；新增工具 `search_history`
   （找早前信息或翻历史算例）；会话结束时任务+答复入库。
 - 索引历史算例：`python -m vasp_core.memory index` 扫 `runs/` 与 `batches/`
@@ -809,12 +811,12 @@ top_k = 3
 `POST /api/memory/index`。安全边界不变：本页纯只读 + 索引写入记忆库，
 不碰 runs/ 与源目录里的任何文件。
 
-## 22. 设置页（v4.7.0，云端模型与双模型同屏）
+## 22. 设置页（v6.0.1：对话模型 + 记忆层后端；embedding 模型自动）
 
-顶部页签新增 **设置**：v4.5.0 起本工具就是**双模型并行**——`[llm]` 的
-对话模型（调工具、改文件）与 `[memory]` 的 embedding 模型（查历史算例）
-互相独立、各走各的端点；这一版把两边的配置都搬上网页，云端模型不用再
-手改 toml 重启。
+顶部页签的 **设置** 页有两块：**对话模型**（智能体调工具、改文件的那一个）
+与 **记忆模型**（历史检索用的 embedding）。对话模型的模型名仍是 `[llm]`
+的一部分；embedding 的**模型名不让用户选**——选后端就够了，模型由后端
+自动决定。
 
 - **对话模型卡**：内置四预设——本地 Ollama / DeepSeek / SiliconFlow /
   OpenAI，也支持保存任意 OpenAI 兼容端点为自定义配置（名字 + 地址 +
@@ -822,10 +824,18 @@ top_k = 3
   「应用」写入 `[llm]` 并立即探活——运行中的智能体会话不受影响（它在
   启动时已捕获自己的配置），只对新会话生效。API key 存在本机
   `vasp-prep.local.toml`（gitignore 内），页面绝不回显。
-- **记忆模型卡**：backend（ollama / siliconflow / off）+ 模型 + 地址 +
-  key + 远程知情确认。「测试」返回向量维度与延迟；「应用」重建记忆库
-  连接并刷新页头徽章。bge-m3 两边同维（1024），本地↔云端切换不需要
-  重建库。
+- **key 直通（v4.8.1）**：内置预设本身不带 key；云端端点「测试/应用」
+  时表单里填的 key 会一并使用并保存，云端没 key 直接 400 说明，不再拿
+  占位值打出去换回一个看不懂的 401。
+- **别名容错（v6.0.1）**：`/models` 列表可能滞后于服务端别名（如
+  DeepSeek 列表只有 `deepseek-flash`，而 `deepseek-chat` 实际可用）——
+  探活发现"列表里没有"时会真发一个 1-token 请求确认，能用就判在线。
+- **记忆模型卡（v6.0.1）**：选后端（本地 Ollama / SiliconFlow 云端 / off）
+  就够了——**embedding 模型名不用选，按后端自动**（本地 `bge-m3`、
+  云端 `BAAI/bge-m3`，两者同为 1024 维）。云端端点要填 API key 并勾选
+  "允许云端"；它失败（余额不足、key 失效、断网）时自动落回本地 ollama，
+  本地也不可用才降级为"只能浏览、不能语义搜索"。`[memory].model` 仍可
+  在 `vasp-prep.local.toml` 里手工覆盖（高级用法）。
 - **页头双徽章**：`modelBadge`（对话模型在线状态）+ `memoryBadge`
   （记忆库状态），双模型健康一屏看完。
 

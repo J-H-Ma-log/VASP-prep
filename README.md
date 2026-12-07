@@ -409,7 +409,7 @@ ollama list          # 确认模型名
 | ④ | 注册表 `HKCU`/`HKLM\Software\Python\PythonCore` | 正常安装的 Python |
 | ⑤ | `py.exe -3` | 有官方启动器 |
 | ⑥ | `where python` | PATH 干净时 |
-| ⑦ | `D:\Scientific Exploration Tools\Python`、`%LOCALAPPDATA%\Programs\Python\Python3*` 等 | 兜底 |
+| ⑦ | `%LOCALAPPDATA%\Programs\Python\Python3*`、`%ProgramFiles%\Python3*`、`C:\Python3*` | 兜底 |
 
 > 为什么不信裸词 `python`：cmd 是**按 PATH 顺序逐个目录**找命令的。只要 PATH 里混进一个
 > 带引号的非法条目（比如 `C:\...\Xshell 8"`），cmd 在那里就停了，后面所有目录都搜不到——

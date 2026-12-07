@@ -71,8 +71,6 @@ for /f "usebackq delims=" %%P in (`where python 2^>nul`) do (
 if defined FOUND goto :emit
 
 REM ---- 7) common folders -------------------------------------
-if exist "D:\Scientific Exploration Tools\Python\python.exe" set "FOUND=D:\Scientific Exploration Tools\Python\python.exe"
-if defined FOUND goto :emit
 for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*") do if not defined FOUND if exist "%%~fD\python.exe" set "FOUND=%%~fD\python.exe"
 if defined FOUND goto :emit
 for /d %%D in ("%ProgramFiles%\Python3*") do if not defined FOUND if exist "%%~fD\python.exe" set "FOUND=%%~fD\python.exe"

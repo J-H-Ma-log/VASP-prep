@@ -154,9 +154,9 @@ python -m vasp_mcp.server --selftest # 自测，成功退出 0
 
 ```json
 {"mcpServers": {"vasp-prep": {
-  "command": "D:\\Scientific Exploration Tools\\Python\\python.exe",
+  "command": "C:\\path\\to\\python.exe",
   "args": ["-m", "vasp_mcp.server"],
-  "cwd": "C:\\Users\\<user>\\Desktop\\Deepseek Harness\\科研\\vasp-prep"
+  "cwd": "C:\\path\\to\\vasp-prep"
 }}}
 ```
 
